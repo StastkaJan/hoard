@@ -185,23 +185,62 @@ impl Store {
         let Some(expr) = match_expr(terms) else {
             return Ok(Vec::new());
         };
+        self.candidates(
+            "bm25(chunk_fts) AS score FROM chunk_fts JOIN chunk c ON c.id = chunk_fts.rowid",
+            "chunk_fts MATCH ?1",
+            "score",
+            Value::Text(expr),
+            filter,
+            limit,
+        )
+    }
+
+    /// Chunks whose symbol is `name` or ends in `.name` (`Type.method`), in index order;
+    /// `bm25` is 0.
+    /// shortcut: no index on `chunk.symbol`, so this scans every chunk; add one (or the 2.3
+    /// symbols table) when search latency on big sources needs it.
+    pub fn symbol_candidates(
+        &self,
+        name: &str,
+        filter: &Filter,
+        limit: usize,
+    ) -> Result<Vec<KeywordHit>> {
+        self.candidates(
+            "0.0 AS score FROM chunk c",
+            "(c.symbol = ?1 OR (length(c.symbol) > length(?1)
+               AND substr(c.symbol, -length(?1) - 1) = '.' || ?1))",
+            "c.id",
+            Value::Text(name.into()),
+            filter,
+            limit,
+        )
+    }
+
+    /// `SELECT <hit columns>, <score_from> JOIN file/source WHERE <cond on ?1> AND filter`.
+    fn candidates(
+        &self,
+        score_from: &str,
+        cond: &str,
+        order: &str,
+        arg: Value,
+        filter: &Filter,
+        limit: usize,
+    ) -> Result<Vec<KeywordHit>> {
         let kind = match filter.kind {
             None | Some(SourceKind::Both) => Value::Null,
             Some(k) => Value::Text(k.as_str().into()),
         };
-        let mut sql = String::from(
+        let mut sql = format!(
             "SELECT c.id, s.name, f.path, f.lang, f.is_test, c.kind, c.symbol,
-                    c.start_line, c.end_line, c.content, bm25(chunk_fts) AS score
-             FROM chunk_fts
-             JOIN chunk c ON c.id = chunk_fts.rowid
+                    c.start_line, c.end_line, c.content, {score_from}
              JOIN file f ON f.id = c.file_id
              JOIN source s ON s.id = f.source_id
-             WHERE chunk_fts MATCH ?1
+             WHERE {cond}
                AND (?2 IS NULL OR s.kind IN (?2, 'both'))
-               AND (?3 OR f.is_test = 0)",
+               AND (?3 OR f.is_test = 0)"
         );
         let mut args = vec![
-            Value::Text(expr),
+            arg,
             kind,
             Value::Integer(filter.include_tests.into()),
             Value::Integer(limit.try_into().unwrap_or(i64::MAX)),
@@ -213,7 +252,7 @@ impl Store {
             sql += &format!(" AND s.name IN ({})", marks.join(", "));
             args.extend(filter.sources.iter().cloned().map(Value::Text));
         }
-        sql += " ORDER BY score LIMIT ?4";
+        sql += &format!(" ORDER BY {order} LIMIT ?4");
         let mut st = self.db.prepare(&sql)?;
         st.query_map(rusqlite::params_from_iter(args), |r| {
             Ok(KeywordHit {

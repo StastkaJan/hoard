@@ -89,10 +89,16 @@ pub fn score(candidates: Vec<Candidate>, q: &Analyzed, include_tests: bool) -> V
         .map(|c| {
             let mut s: f64 = c.ranks.iter().map(|&(_, r)| rrf_term(r, RRF_K)).sum();
             let ids = &q.identifiers;
-            if ids
-                .iter()
-                .any(|id| c.symbol.as_deref() == Some(id.as_str()))
-            {
+            // Methods are named `Type.method`, so `method` also names their definition.
+            let defines = |id: &String| {
+                c.symbol.as_deref().is_some_and(|sym| {
+                    sym == id
+                        || sym
+                            .strip_suffix(id.as_str())
+                            .is_some_and(|head| head.ends_with('.'))
+                })
+            };
+            if ids.iter().any(defines) {
                 s *= DEFINITION_BOOST;
             } else if ids.iter().any(|id| {
                 c.content.contains(id.as_str())
@@ -223,6 +229,23 @@ mod tests {
         );
         let ids: Vec<ChunkId> = out.iter().map(|s| s.candidate.id).collect();
         assert_eq!(ids, vec![3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn method_symbol_counts_as_definition() {
+        let q = analyze("keywordCandidates");
+        let out = score(
+            vec![
+                cand(1, "a.rs", None, "s.keywordCandidates(x)", 1),
+                cand(2, "b.rs", Some("Store.keywordCandidates"), "fn x() {}", 3),
+                // A suffix without the `.` separator is not the same name.
+                cand(3, "c.rs", Some("MykeywordCandidates"), "fn y() {}", 2),
+            ],
+            &q,
+            false,
+        );
+        let ids: Vec<ChunkId> = out.iter().map(|s| s.candidate.id).collect();
+        assert_eq!(ids, vec![2, 1, 3]);
     }
 
     #[test]

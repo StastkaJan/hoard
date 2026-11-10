@@ -4,6 +4,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use hoard_core::eval;
 use hoard_core::model::{Source, SourceKind};
+use hoard_core::rank::FileHits;
+use hoard_local::compose::{IndexReport, SearchOpts, Services};
 use hoard_local::config::{self, Config};
 
 #[derive(Parser)]
@@ -36,6 +38,24 @@ enum Command {
     Remove { name: String },
     /// List sources
     Sources,
+    /// Index new and changed files of one source, or all
+    Index { name: Option<String> },
+    /// Search the index
+    Search {
+        query: String,
+        /// Print the grouped hits as JSON
+        #[arg(long)]
+        json: bool,
+        /// Maximum hits
+        #[arg(short, default_value_t = 10)]
+        k: usize,
+        /// Only this source
+        #[arg(long)]
+        source: Option<String>,
+        /// Do not exclude test files
+        #[arg(long)]
+        include_tests: bool,
+    },
     /// Score search against the eval set (Recall@5, MRR)
     Eval {
         #[arg(long, default_value = "eval/queries.yaml")]
@@ -57,10 +77,27 @@ fn main() -> ExitCode {
         Command::Remove { name } => Config::load(&cfg_path).and_then(|mut cfg| {
             cfg.remove(&name)?;
             cfg.save(&cfg_path)?;
+            Services::local()?.forget(&name)?;
             println!("removed {name}");
             Ok(())
         }),
-        Command::Sources => Config::load(&cfg_path).map(|cfg| print_sources(&cfg.sources)),
+        Command::Sources => Services::local().and_then(|svc| print_sources(&svc)),
+        Command::Index { name } => Services::local()
+            .and_then(|mut svc| svc.index(name.as_deref()))
+            .map(|reports| reports.iter().for_each(print_report)),
+        Command::Search {
+            query,
+            json,
+            k,
+            source,
+            include_tests,
+        } => Services::local().and_then(|svc| {
+            let opts = SearchOpts {
+                source,
+                include_tests,
+            };
+            print_hits(&svc.search(&query, &opts, k)?, json)
+        }),
         Command::Eval { file } => run_eval(&file),
     };
     match result {
@@ -99,15 +136,23 @@ fn add(
     Ok(())
 }
 
-fn print_sources(sources: &[Source]) {
+fn print_sources(svc: &Services) -> Result<(), String> {
+    let sources = svc.sources();
     if sources.is_empty() {
         println!("no sources (add one with `hoard add <path>`)");
-        return;
+        return Ok(());
     }
     let width = |f: fn(&Source) -> usize| sources.iter().map(f).max().unwrap_or(0).max(4);
     let (w, rw) = (width(|s| s.name.len()), width(|s| s.root.len()));
-    println!("{:w$}  {:9}  {:rw$}  FLAGS", "NAME", "KIND", "ROOT");
+    println!(
+        "{:w$}  {:9}  {:rw$}  {:>6}  {:>7}  FLAGS",
+        "NAME", "KIND", "ROOT", "FILES", "CHUNKS"
+    );
     for s in sources {
+        let (files, chunks) = match svc.counts(&s.name)? {
+            Some((f, c)) => (f.to_string(), c.to_string()),
+            None => ("-".into(), "-".into()),
+        };
         let flags: Vec<&str> = [
             (s.push, "push"),
             (s.writable, "writable"),
@@ -117,7 +162,7 @@ fn print_sources(sources: &[Source]) {
         .filter_map(|(on, f)| on.then_some(f))
         .collect();
         let line = format!(
-            "{:w$}  {:9}  {:rw$}  {}",
+            "{:w$}  {:9}  {:rw$}  {files:>6}  {chunks:>7}  {}",
             s.name,
             s.kind.as_str(),
             s.root,
@@ -125,18 +170,96 @@ fn print_sources(sources: &[Source]) {
         );
         println!("{}", line.trim_end());
     }
+    Ok(())
 }
 
+fn print_report(r: &IndexReport) {
+    println!(
+        "{}: scanned {}, changed {}, deleted {}, skipped {} in {:.2}s",
+        r.source,
+        r.scanned,
+        r.changed,
+        r.deleted,
+        r.skipped,
+        r.elapsed.as_secs_f64()
+    );
+}
+
+fn print_hits(files: &[FileHits], json: bool) -> Result<(), String> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(files).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    if files.is_empty() {
+        println!("no results");
+    }
+    for f in files {
+        println!("{}: {}", f.source, f.path);
+        for h in &f.hits {
+            println!(
+                "  {}  {}  {:.4}",
+                h.loc,
+                h.symbol.as_deref().unwrap_or("-"),
+                h.score
+            );
+            for line in h.snippet.lines().take(2) {
+                println!("      {line}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Indexes the eval sources into `$HOARD_HOME/eval.db` (never the user's index) and scores
+/// the ranked file paths of each query, searched within its own source.
 fn run_eval(file: &Path) -> Result<(), String> {
     let set = std::fs::read_to_string(file)
         .map_err(|e| e.to_string())
         .and_then(|text| eval::parse(&text))
         .map_err(|e| format!("{}: {e}", file.display()))?;
-    // search does not exist until plan step 1.5
-    let s = eval::score(&set, 5, |_| Vec::new());
+    let home = std::env::home_dir().unwrap_or_default();
+    let sources = set
+        .sources
+        .iter()
+        .map(|s| Source {
+            name: s.name.clone(),
+            root: match s.root.strip_prefix("~/") {
+                Some(rest) => home.join(rest).to_string_lossy().into_owned(),
+                None => s.root.clone(),
+            },
+            kind: s.kind,
+            writable: false,
+            auto_approve: false,
+            push: false,
+        })
+        .collect();
+    let mut svc = Services::open(sources, &config::hoard_home().join("eval.db"))?;
+    let reports = svc.index(None)?;
+    reports.iter().for_each(print_report);
+    let index_secs: f64 = reports.iter().map(|r| r.elapsed.as_secs_f64()).sum();
+    let mut failed = None;
+    let s = eval::score(&set, 5, |q| {
+        let opts = SearchOpts {
+            source: Some(q.source.clone()),
+            include_tests: false,
+        };
+        match svc.search(&q.query, &opts, 10) {
+            Ok(files) => files.into_iter().map(|f| f.path).collect(),
+            Err(e) => {
+                failed.get_or_insert(e);
+                Vec::new()
+            }
+        }
+    });
+    if let Some(e) = failed {
+        return Err(e);
+    }
     println!(
-        "Recall@5 {:.2}  MRR {:.2}  ({} queries)",
-        s.recall, s.mrr, s.queries
+        "Recall@5 {:.2}  MRR {:.2}  ({} queries, index {:.2}s)",
+        s.recall, s.mrr, s.queries, index_secs
     );
     if !s.missed.is_empty() {
         println!("missed: {}", s.missed.join(", "));
