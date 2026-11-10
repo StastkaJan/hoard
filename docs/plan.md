@@ -1,0 +1,58 @@
+# Plan: Hoard v1
+
+Spec: `docs/spec.md` · Architecture: `docs/architecture.md` · Check: `./check.sh` (fmt + clippy + test + wasm build of the worker)
+
+Each step: run the tests → failing test → code → full check green → tick the box. One step per session if long; update the progress log.
+
+## Milestone 0 — harness + spikes
+- [ ] 0.1 Cargo workspace (`hoard-core`, `hoard-local`, `hoard-worker`), `check.sh` = `cargo fmt --check` + `cargo clippy --workspace --all-targets -D warnings` + `cargo test --workspace` + `cargo build -p hoard-worker --target wasm32-unknown-unknown --release` + size print + "no `store::` in surfaces" grep + `cf-adapt(CFn)` markers ↔ `docs/portability.md` register cross-check. (verify: green on empty crates; a fake unregistered marker fails it)
+- [ ] 0.2 Spike local: `rusqlite` bundled FTS5 + `sqlite-vec` + `tree-sitter` (Rust + TS grammars) on Windows. (verify: smoke test inserts a vector + FTS row, parses a file)
+- [ ] 0.3 Spike Worker: workers-rs hello with D1 (FTS5 `bm25()` query), Vectorize upsert/query with metadata filter through a `wasm-bindgen` extern (workers-rs has no Vectorize binding), Workers AI embedding; `wrangler dev`. Check whether `rmcp` model types build for wasm (spec open question 2). (verify: one request returns a fused result; bundle size and CPU ms noted)
+- [ ] 0.4 Eval set `eval/queries.yaml`: 30+ queries over 3 real repos from `projects/` + 1 `*-kb` folder, expected paths; `hoard eval` prints Recall@5 / MRR. (verify: runs, scores 0 before search exists)
+
+## Milestone 1 — local keyword search end to end
+- [ ] 1.1 Config + sources: add/remove/list, ignore rules, secret filter in `hoard-core::secrets`. (verify: tests incl. `.env` and key lines skipped)
+- [ ] 1.2 Local store: schema + migrations, per-file replace transaction. (verify: reindex same file twice → no duplicates)
+- [ ] 1.3 Chunkers: markdown by heading, line-window fallback, then tree-sitter Rust/TS/JS/Python with signature-prepend split. (verify: golden-file tests)
+- [ ] 1.4 Incremental indexer (hash compare) + `hoard index`. (verify: second run touches 0 files)
+- [ ] 1.5 Core search: query analyzer, BM25 candidates, identifier boost, test down-rank, grouping; `hoard search`. (verify: eval baseline recorded)
+- [ ] 1.6 Core MCP JSON-RPC + stdio surface with `search`, `read` (path guard), `sources`. (verify: path-escape tests; `claude mcp add hoard -- hoard mcp` manual run)
+
+## Milestone 2 — semantic + code intelligence
+- [ ] 2.1 `Embedder` impls: none, local ONNX, Ollama, OpenAI-compatible; model id in `meta`. (verify: fake embedder unit test; real model smoke)
+- [ ] 2.2 Vector candidates + RRF + `expand`. (verify: eval — hybrid > BM25-only and > vector-only)
+- [ ] 2.3 Symbols + refs via tree-sitter tag queries; `symbol`, `references`, `outline`. (verify: 95 % def hit rate on sample)
+- [ ] 2.4 Repo map (rank by ref count, token budget). (verify: snapshot test)
+- [ ] 2.5 Remaining languages: Go, Java, C/C++, C#. (verify: one fixture each)
+- [ ] 2.6 Watcher (debounced per-file reindex). (verify: edit → searchable < 5 s)
+
+## Milestone 3 — knowledge + write-back (local)
+- [ ] 3.1 Notes: frontmatter, backlinks, tags; `note`; skills → MCP prompts. (verify: fixture KB tests)
+- [ ] 3.2 `history` (git log/blame). (verify: fixture repo test)
+- [ ] 3.3 KB repo init + `propose` → branch/worktree commit; `hoard review` list/diff/approve/reject. (verify: round trip; reject leaves main untouched)
+- [ ] 3.4 Optional reranker. (verify: eval delta recorded; keep only if it helps)
+
+## Milestone 4 — HTTP, web UI, self-hosted server
+- [ ] 4.1 `hoard serve`: Streamable HTTP MCP + `/api` on 127.0.0.1, token + Host check. (verify: no token → 401; bad Host → 403)
+- [ ] 4.2 Web UI (ADR 0005): search, file/note view, proposals review with diff. (verify: browser check; keyboard-only pass; untrusted-HTML fixture stays text)
+- [ ] 4.3 `core::sync` handlers + `/sync/manifest`, `/sync/files` on `hoard serve --public`; `hoard push` client. (verify: push twice → second sends 0 files; local delete → remote delete; `.env` never sent)
+- [ ] 4.4 `--public` hardening: refuse to start without `public_host` + both tokens; Host = `public_host`; MCP token cannot call `/sync/*`. Short self-host guide (systemd or container + Caddy for TLS). (verify: tests for each refusal; run on a second machine or container and connect Claude Code over HTTPS)
+
+## Milestone 5 — Cloudflare Worker
+- [ ] 5.1 D1 migrations + `Index` over D1/Vectorize; Workers AI `Embedder`. (verify: `wrangler dev` integration test with fixture rows)
+- [ ] 5.2 Worker sync adapter (D1 `batch()`, Vectorize upsert/delete) behind the same `core::sync` handlers. (verify: the 4.3 push tests pass against `wrangler dev`)
+- [ ] 5.3 `/mcp` + `/api` + UI on the Worker with both tokens; `history` hidden via `Caps { git: false }`. (verify: no token → 401; MCP token cannot call `/sync/*`)
+- [ ] 5.4 Worker proposals (CF3) + `hoard pull` (conflict on changed `base_hash` keeps branch). (verify: approve in Worker UI → pull → on KB main → searchable after push)
+- [ ] 5.5 Eval against the Worker. (verify: within 0.05 of local Recall@5)
+- [ ] 5.6 Deploy guide in README (`wrangler d1 create`, `vectorize create` + metadata indexes, secrets, optional Access, `claude mcp add --transport http`, claude.ai connector with request header). (verify: fresh deploy from the guide works)
+- [ ] 5.7 OAuth for claude.ai, only if request-header auth is not available on the account (spec open question 1). (verify: claude.ai connector lists tools)
+
+## Milestone 6 — finish
+- [ ] 6.1 Tool descriptions reviewed by running a fresh agent on 5 tasks (local, Server, Worker). (verify: tasks done without asking how)
+- [ ] 6.2 Removal drill: in a scratch worktree delete `crates/hoard-worker` and follow `docs/portability.md`. (verify: `check.sh` green; note anything the register missed and add it)
+- [ ] 6.3 Tidy: remove dead code, no behaviour change.
+
+## Progress log
+- 2026-11-10: spec, architecture, ADRs 0001–0003 written (TypeScript draft).
+- 2026-11-10: re-planned for Rust + Cloudflare Worker: ADRs 0001–0002 rewritten, 0004 (Worker), 0005 (web UI) added; spec gains deployment modes, CLI, config, sync. Next: answer open questions in spec, then 0.1.
+- 2026-11-10: any-host support: `hoard serve --public` as self-hosted remote, `[remote]` config, capabilities instead of host checks, `docs/portability.md` with `cf-adapt` register (CF1–CF5), ADR 0006; sync moved into Milestone 4 so it exists before the Worker.
