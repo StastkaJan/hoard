@@ -15,7 +15,7 @@ Each step: run the tests → failing test → code → full check green → tick
 - [x] 0.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
 
 ## Milestone 1 — local keyword search end to end
-- [ ] 1.1 Config + sources: add/remove/list, ignore rules, secret filter in `hoard-core::secrets`. (verify: tests incl. `.env` and key lines skipped)
+- [x] 1.1 Config + sources: add/remove/list, ignore rules, secret filter in `hoard-core::secrets`. (verify: tests incl. `.env` and key lines skipped)
 - [ ] 1.2 Local store: schema + migrations, per-file replace transaction. (verify: reindex same file twice → no duplicates)
 - [ ] 1.3 Chunkers: markdown by heading, line-window fallback, then tree-sitter Rust/TS/JS/Python with signature-prepend split. (verify: golden-file tests)
 - [ ] 1.4 Incremental indexer (hash compare) + `hoard index`. (verify: second run touches 0 files)

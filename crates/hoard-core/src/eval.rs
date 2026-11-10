@@ -2,6 +2,8 @@
 
 use serde::Deserialize;
 
+use crate::model::SourceKind;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvalSet {
@@ -15,13 +17,6 @@ pub struct EvalSource {
     pub name: String,
     pub root: String,
     pub kind: SourceKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SourceKind {
-    Code,
-    Knowledge,
 }
 
 #[derive(Debug, Deserialize)]

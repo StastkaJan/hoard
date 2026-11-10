@@ -5,3 +5,5 @@
 // cf-adapt(CF1): core stays I/O-free and wasm-buildable so the v1.1 Worker can reuse it. Remove: drop the wasm build step from check.sh.
 
 pub mod eval;
+pub mod model;
+pub mod secrets;

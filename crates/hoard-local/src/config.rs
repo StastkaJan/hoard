@@ -1,0 +1,129 @@
+//! `~/.hoard/config.toml` and the sources registry.
+
+use std::path::{Path, PathBuf};
+
+use hoard_core::model::Source;
+use serde::{Deserialize, Serialize};
+
+/// `$HOARD_HOME`, else `~/.hoard`.
+pub fn hoard_home() -> PathBuf {
+    std::env::var_os("HOARD_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".hoard"))
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default, rename = "source")]
+    pub sources: Vec<Source>,
+    /// Tables this version does not read (`[embed]`, `[remote]`, `[serve]`), kept on save.
+    #[serde(flatten)]
+    pub other: toml::Table,
+}
+
+impl Config {
+    /// A missing file is an empty config.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let text = toml::to_string(self).map_err(|e| e.to_string())?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn add(&mut self, source: Source) -> Result<(), String> {
+        if self.sources.iter().any(|s| s.name == source.name) {
+            return Err(format!("source {} already exists", source.name));
+        }
+        self.sources.push(source);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, name: &str) -> Result<(), String> {
+        let before = self.sources.len();
+        self.sources.retain(|s| s.name != name);
+        if self.sources.len() == before {
+            return Err(format!("no source named {name}"));
+        }
+        Ok(())
+    }
+}
+
+/// Canonical absolute root (no `\\?\` prefix on Windows) and its folder name.
+pub fn canonical_root(path: &Path) -> Result<(String, Option<String>), String> {
+    let root = dunce::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !root.is_dir() {
+        return Err(format!("{}: not a directory", path.display()));
+    }
+    let name = root.file_name().map(|n| n.to_string_lossy().into_owned());
+    let root = root
+        .to_str()
+        .ok_or_else(|| format!("{}: path is not valid UTF-8", root.display()))?;
+    Ok((root.to_string(), name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hoard_core::model::SourceKind;
+
+    fn source(name: &str) -> Source {
+        Source {
+            name: name.into(),
+            root: "/r".into(),
+            kind: SourceKind::Both,
+            writable: true,
+            auto_approve: false,
+            push: true,
+        }
+    }
+
+    #[test]
+    fn round_trip_keeps_sources_and_unknown_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[embed]\nprovider = \"none\"\n\n[[source]]\nname = \"a\"\nroot = \"/a\"\nkind = \"code\"\n",
+        )
+        .unwrap();
+        let mut cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.sources[0].kind, SourceKind::Code);
+        assert!(!cfg.sources[0].push, "flags default to false");
+        cfg.add(source("b")).unwrap();
+        cfg.save(&path).unwrap();
+        let back = Config::load(&path).unwrap();
+        assert_eq!(back.sources, cfg.sources);
+        assert_eq!(back.other["embed"]["provider"].as_str(), Some("none"));
+    }
+
+    #[test]
+    fn missing_file_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            Config::load(&dir.path().join("config.toml"))
+                .unwrap()
+                .sources
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn duplicate_and_unknown_names_are_rejected() {
+        let mut cfg = Config::default();
+        cfg.add(source("a")).unwrap();
+        assert!(cfg.add(source("a")).unwrap_err().contains("already exists"));
+        assert!(cfg.remove("b").unwrap_err().contains("no source named b"));
+        cfg.remove("a").unwrap();
+        assert!(cfg.sources.is_empty());
+    }
+}
