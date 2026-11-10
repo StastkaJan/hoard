@@ -112,6 +112,16 @@ impl Store {
             .collect()
     }
 
+    /// Whether `(source, path)` is in the index; `path` in stored form (relative, `/`).
+    pub fn has_file(&self, source: &str, path: &str) -> Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM file f JOIN source s ON s.id = f.source_id
+                            WHERE s.name = ?1 AND f.path = ?2)",
+            [source, path],
+            |r| r.get(0),
+        )
+    }
+
     /// Replaces `file` and all its chunks in one transaction. `file.source` must exist.
     pub fn replace_file(&mut self, file: &File, chunks: &[Chunk]) -> Result<()> {
         let tx = self.db.transaction()?;

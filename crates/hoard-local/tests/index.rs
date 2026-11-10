@@ -105,8 +105,8 @@ fn search_finds_method_definition_by_symbol_and_honours_filters() {
     assert_eq!(files.len(), 2);
 
     let other = SearchOpts {
-        source: Some("nope".into()),
-        include_tests: false,
+        sources: vec!["nope".into()],
+        ..SearchOpts::default()
     };
     assert!(
         svc.search("keyword_candidates", &other, 10)

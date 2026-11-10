@@ -4,12 +4,13 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use hoard_core::model::{File, Source};
+use hoard_core::model::{File, Source, SourceKind};
+use hoard_core::ports::{Backend, Caps, SearchParams, SourceInfo};
 use hoard_core::query;
 use hoard_core::rank::{self, Candidate, DEFAULT_TOKEN_BUDGET, FileHits, List};
 
 use crate::store::{Filter, KeywordHit, Store};
-use crate::{config, ingest, sources};
+use crate::{config, guard, ingest, sources};
 
 /// Candidates fetched per list before fusion.
 const CANDIDATES: usize = 50;
@@ -36,8 +37,10 @@ pub struct IndexReport {
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchOpts {
-    /// Restrict to this source; `None` searches all.
-    pub source: Option<String>,
+    /// Restrict to these sources; empty searches all.
+    pub sources: Vec<String>,
+    /// `None` searches code and knowledge.
+    pub kind: Option<SourceKind>,
     pub include_tests: bool,
 }
 
@@ -146,8 +149,8 @@ impl Services {
     ) -> Result<Vec<FileHits>, String> {
         let analyzed = query::analyze(q);
         let filter = Filter {
-            sources: opts.source.iter().cloned().collect(),
-            kind: None,
+            sources: opts.sources.clone(),
+            kind: opts.kind,
             include_tests: opts.include_tests,
         };
         let keyword = db(self
@@ -171,6 +174,56 @@ impl Services {
         }
         let scored = rank::score(by_id.into_values().collect(), &analyzed, opts.include_tests);
         Ok(rank::shape(&scored, limit, DEFAULT_TOKEN_BUDGET))
+    }
+}
+
+impl Backend for Services {
+    async fn search(&self, p: &SearchParams) -> Result<Vec<FileHits>, String> {
+        let opts = SearchOpts {
+            sources: p.sources.clone(),
+            kind: p.kind,
+            include_tests: p.include_tests,
+        };
+        Services::search(self, &p.query, &opts, p.limit)
+    }
+
+    async fn read(
+        &self,
+        source: &str,
+        path: &str,
+        start: Option<u32>,
+        end: Option<u32>,
+    ) -> Result<String, String> {
+        let src = self
+            .sources
+            .iter()
+            .find(|s| s.name == source)
+            .ok_or_else(|| format!("no source named {source}"))?;
+        guard::read(&src.root, path, start, end, |p| {
+            db(self.store.has_file(source, p))
+        })
+    }
+
+    async fn sources(&self) -> Result<Vec<SourceInfo>, String> {
+        self.sources
+            .iter()
+            .map(|s| {
+                Ok(SourceInfo {
+                    name: s.name.clone(),
+                    kind: s.kind,
+                    root: s.root.clone(),
+                    indexed: self.counts(&s.name)?,
+                })
+            })
+            .collect()
+    }
+
+    fn caps(&self) -> Caps {
+        // git flips to true with `history` (plan 3.2).
+        Caps {
+            git: false,
+            fs: true,
+        }
     }
 }
 

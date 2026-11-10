@@ -56,6 +56,8 @@ enum Command {
         #[arg(long)]
         include_tests: bool,
     },
+    /// Serve MCP over stdio (for agents: `claude mcp add hoard -- hoard mcp`)
+    Mcp,
     /// Score search against the eval set (Recall@5, MRR)
     Eval {
         #[arg(long, default_value = "eval/queries.yaml")]
@@ -93,11 +95,15 @@ fn main() -> ExitCode {
             include_tests,
         } => Services::local().and_then(|svc| {
             let opts = SearchOpts {
-                source,
+                sources: source.into_iter().collect(),
+                kind: None,
                 include_tests,
             };
             print_hits(&svc.search(&query, &opts, k)?, json)
         }),
+        Command::Mcp => {
+            Services::local().and_then(|svc| hoard_local::surfaces::mcp_stdio::run(&svc))
+        }
         Command::Eval { file } => run_eval(&file),
     };
     match result {
@@ -243,8 +249,8 @@ fn run_eval(file: &Path) -> Result<(), String> {
     let mut failed = None;
     let s = eval::score(&set, 5, |q| {
         let opts = SearchOpts {
-            source: Some(q.source.clone()),
-            include_tests: false,
+            sources: vec![q.source.clone()],
+            ..SearchOpts::default()
         };
         match svc.search(&q.query, &opts, 10) {
             Ok(files) => files.into_iter().map(|f| f.path).collect(),

@@ -364,9 +364,11 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 name = "hoard-core"
 version = "0.1.0"
 dependencies = [
+ "pollster",
  "regex",
  "serde",
  "serde-saphyr",
+ "serde_json",
 ]
 
 [[package]]
@@ -378,6 +380,7 @@ dependencies = [
  "dunce",
  "hoard-core",
  "ignore",
+ "pollster",
  "rusqlite",
  "serde",
  "serde_json",
@@ -496,6 +499,12 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "pollster"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc6355899e1c9462875b6757c79f3caa011a1fdae12bbb1a2e72dd1f234f8336"
 
 [[package]]
 name = "proc-macro2"

@@ -14,7 +14,7 @@ const DEFAULT_IGNORES: &[&str] = &[
     ".venv",
     "__pycache__",
 ];
-const MAX_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 1024 * 1024;
 
 /// Indexable files under `root`, as sorted `/`-separated paths relative to it.
 /// Honours `.gitignore`, `.ignore` and git excludes (repo or not), skips default-ignored dirs,

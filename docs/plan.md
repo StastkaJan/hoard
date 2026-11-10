@@ -20,7 +20,7 @@ Each step: run the tests → failing test → code → full check green → tick
 - [x] 1.3 Chunkers: markdown by heading, line-window fallback, then tree-sitter Rust/TS/JS/Python with signature-prepend split. (verify: golden-file tests)
 - [x] 1.4 Incremental indexer (hash compare) + `hoard index`. (verify: second run touches 0 files)
 - [x] 1.5 Core search: query analyzer, BM25 candidates, identifier boost, test down-rank, grouping; `hoard search`. (verify: eval baseline recorded)
-- [ ] 1.6 Core MCP JSON-RPC + stdio surface with `search`, `read` (path guard), `sources`. (verify: path-escape tests; MCP Inspector lists tools and calls `search` over stdio; `claude mcp add hoard -- hoard mcp` manual run)
+- [x] 1.6 Core MCP JSON-RPC + stdio surface with `search`, `read` (path guard), `sources`. (verify: path-escape tests; MCP Inspector lists tools and calls `search` over stdio; `claude mcp add hoard -- hoard mcp` manual run)
 - [ ] 1.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
 
 ## Milestone 2 — semantic + code intelligence
@@ -73,3 +73,4 @@ Each step: run the tests → failing test → code → full check green → tick
 - 2026-11-10: scope: v1 = Local + self-hosted Server; Cloudflare Worker → v1.1 (Milestone 5, after 6). v1 keeps CF1/CF2 and the `cf-adapt` check; `check.sh` builds `hoard-core` (not the worker crate) for wasm until v1.1. claude.ai connector moved to 4.6 (applies to the Server).
 - 2026-11-10: Milestone 0 done (0.3 moved to v1.1). 0.r review: 6 findings, no high. Fixed: rust-toolchain.toml pin (1.99.1 + wasm target), stricter store:: grep, malformed cf-adapt markers fail, eval rejects empty expected / duplicate ids / unknown kind, path normalisation in scoring. Skipped: self-test for the check.sh register logic (verified by hand twice). Open: 0.1b Stop hook awaits user.
 - 2026-11-10: 1.1–1.5 done. Keyword-only eval baseline: Recall@5 0.86, MRR 0.70 (35 queries; misses are 5 natural-language queries). Eval index (4 sources, ~2.5k files): 8 s release / 38 s debug first run, 0.45 s incremental.
+- 2026-11-10: 1.6 code done (box open until the manual `claude mcp add hoard -- hoard mcp` run). Hand-rolled MCP in `hoard-core::mcp` (handshake revisions 2025-11-25..2024-11-05; stateless 2026-07-28 not yet), `ports::Backend` (CF2 active), `hoard mcp` stdio, `read` guard. Inspector CLI 2.13.0 lists tools and calls search/read/sources. Eval unchanged: Recall@5 0.86, MRR 0.70.

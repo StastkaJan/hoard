@@ -23,6 +23,7 @@ tree-sitter-python = "0.25.0"
 rusqlite = { version = "0.41", features = ["bundled"] }
 blake3 = "1"
 serde_json = "1"
+pollster = "1"
 
 [dev-dependencies]
 sqlite-vec = "0.1"
