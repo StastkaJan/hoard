@@ -1,0 +1,126 @@
+# Hoard eval set: `cargo run -p hoard-local -- eval`.
+# A query is a hit when any `expected` path (relative to the source root) is in the top 5.
+# Sources are read-only projects on the author's machine; paths were checked to exist.
+
+sources:
+  - { name: kancl-a-chaos, root: ~/Desktop/projects/kancl-a-chaos, kind: code }      # TypeScript, Hono server + React web
+  - { name: kittensgame, root: ~/Desktop/projects/kittensgame, kind: code }          # plain JS (dojo) + multiplayer Worker addon
+  - { name: page-analyzer, root: ~/Desktop/projects/page-analyzer, kind: code }      # TypeScript + .mjs services and proofs
+  - { name: databases-kb, root: ~/Desktop/projects/databases-kb, kind: knowledge }   # markdown notes
+
+queries:
+  # --- identifiers ---
+  - { id: id-simulate-fight, source: kancl-a-chaos, query: simulateFight, expected: [src/server/game/combat.ts] }
+  - { id: id-normalize-chat, source: kancl-a-chaos, query: normalizeChatText, expected: [src/server/modules/chat.ts] }
+  - { id: id-prague-day, source: kancl-a-chaos, query: pragueDay, expected: [src/server/lib/prague-time.ts] }
+  - { id: id-single-flight, source: kancl-a-chaos, query: singleFlight, expected: [src/server/lib/single-flight.ts] }
+  - { id: id-xp-to-next, source: kancl-a-chaos, query: xpToNext, expected: [src/server/game/balance.ts] }
+  - { id: id-decompress-lz, source: kittensgame, query: decompressLZData, expected: [game.js] }
+  - { id: id-max-trade-amt, source: kittensgame, query: getMaxTradeAmt, expected: [js/diplomacy.js] }
+  - { id: id-apply-delivery, source: kittensgame, query: applyDelivery, expected: [addons/mp.js] }
+  - { id: id-read-config, source: page-analyzer, query: readConfig, expected: [services/src/config.ts] }
+  - { id: id-is-public-address, source: page-analyzer, query: isPublicAddress, expected: [proofs/isolation/proxy.mjs] }
+  - { id: id-check-boundaries, source: page-analyzer, query: checkBoundaries, expected: [scripts/boundaries.mjs] }
+
+  # --- natural language: where is X handled / how does Y work ---
+  - id: nl-fight-seed
+    source: kancl-a-chaos
+    query: how is the fight made deterministic from a seed
+    expected: [src/server/game/combat.ts]
+  - id: nl-qr-rate-limit
+    source: kancl-a-chaos
+    query: where are QR login attempts rate limited
+    expected: [src/server/qr-login.ts]
+  - id: nl-invite-token
+    source: kancl-a-chaos
+    query: how are invite tokens stored in the database
+    expected: [src/server/modules/invites.ts]
+    note: only a SHA-256 hash is stored
+  - id: nl-mutation-guard
+    source: kancl-a-chaos
+    query: where are cross-origin or non-JSON write requests rejected
+    expected: [src/server/http/guard.ts]
+  - id: nl-guild-war-resolve
+    source: kancl-a-chaos
+    query: how is a guild war resolved and rewarded
+    expected: [src/server/modules/guild-war.ts]
+  - id: nl-night-shift
+    source: kancl-a-chaos
+    query: how does a night shift start, cancel and pay out
+    expected: [src/server/modules/shift.ts]
+  - id: nl-sounds
+    source: kancl-a-chaos
+    query: where are game sound effects loaded and played
+    expected: [src/web/game/sound.ts]
+  - id: nl-expired-trades
+    source: kittensgame
+    query: what happens to multiplayer trade offers when they expire
+    expected: [worker/index.js]
+    note: Lobby alarm() refunds the giver
+  - id: nl-mp-rate-limit
+    source: kittensgame
+    query: how does the multiplayer lobby limit request rate
+    expected: [worker/index.js]
+  - id: nl-cold-warm-season
+    source: kittensgame
+    query: how is the chance of a cold or warm season decided
+    expected: [js/calendar.js]
+  - id: nl-workshop-craft
+    source: kittensgame
+    query: how does crafting resources in the workshop work
+    expected: [js/workshop.js]
+  - id: nl-bearer-auth
+    source: page-analyzer
+    query: how is the bearer token between services checked
+    expected: [services/src/transport.ts]
+  - id: nl-secret-scan
+    source: page-analyzer
+    query: which patterns does the secret scanner use to find leaked API keys
+    expected: [scripts/security.mjs]
+  - id: nl-finding-contract
+    source: page-analyzer
+    query: what fields does a finding have in the scan result contract
+    expected: [packages/contracts/src/index.ts]
+
+  # --- knowledge: answered by a KB note ---
+  - id: kb-keyset
+    source: databases-kb
+    query: why use keyset pagination instead of OFFSET
+    expected: [practices/indexes-and-queries.md]
+  - id: kb-uuidv7
+    source: databases-kb
+    query: when should I use UUIDv7 instead of bigint ids
+    expected: [practices/modelling.md, practices/debates.md]
+  - id: kb-not-null
+    source: databases-kb
+    query: how to add NOT NULL to an existing column without downtime
+    expected: [templates/zero-downtime-migration.md, practices/migrations.md]
+  - id: kb-lock-timeout
+    source: databases-kb
+    query: why set lock_timeout before running a migration
+    expected: [practices/migrations.md]
+  - id: kb-idempotency
+    source: databases-kb
+    query: how to implement idempotency keys for retried payment requests
+    expected: [practices/transactions-and-concurrency.md]
+  - id: kb-job-queue
+    source: databases-kb
+    query: how to build a job queue in Postgres
+    expected: [practices/transactions-and-concurrency.md, practices/choosing-a-store.md]
+    note: FOR UPDATE SKIP LOCKED
+  - id: kb-sqlite-pragmas
+    source: databases-kb
+    query: what settings should every SQLite connection use
+    expected: [practices/sqlite-and-edge.md]
+  - id: kb-agent-prod
+    source: databases-kb
+    query: how to stop a coding agent from deleting production data
+    expected: [practices/agents-and-prod-data.md, templates/agents-md-db-safety.md]
+  - id: kb-write-skew
+    source: databases-kb
+    query: why does Repeatable Read still allow write skew
+    expected: [practices/transactions-and-concurrency.md]
+  - id: kb-restore-test
+    source: databases-kb
+    query: how to make sure backups can actually be restored
+    expected: [practices/security-and-operations.md]

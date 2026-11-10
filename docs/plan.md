@@ -11,7 +11,7 @@ Each step: run the tests → failing test → code → full check green → tick
 - [ ] 0.1b Propose to the user a Stop hook in project `.claude/settings.json` that runs `check.sh`; add it only if they agree. (verify: a failing check blocks the agent's stop)
 - [x] 0.2 Spike local: `rusqlite` bundled FTS5 + `sqlite-vec` + `tree-sitter` (Rust + TS grammars) on Windows. (verify: smoke test inserts a vector + FTS row, parses a file)
 - [ ] 0.3 (moved to v1.1 as 5.0)
-- [ ] 0.4 Eval set `eval/queries.yaml`: 30+ queries over 3 real repos from `projects/` + 1 `*-kb` folder, expected paths; `hoard eval` prints Recall@5 / MRR. (verify: runs, scores 0 before search exists)
+- [x] 0.4 Eval set `eval/queries.yaml`: 30+ queries over 3 real repos from `projects/` + 1 `*-kb` folder, expected paths; `hoard eval` prints Recall@5 / MRR. (verify: runs, scores 0 before search exists)
 - [ ] 0.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
 
 ## Milestone 1 — local keyword search end to end
