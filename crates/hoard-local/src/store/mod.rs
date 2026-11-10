@@ -9,20 +9,23 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Result, TransactionBehavior, params};
 
 /// Applied in order; `PRAGMA user_version` = number applied. Never edit a shipped entry, append.
-const MIGRATIONS: &[&str] = &[include_str!("0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("0001_init.sql"),
+    include_str!("0002_porter.sql"),
+];
 
 pub struct Store {
     db: Connection,
 }
 
-/// Restricts `keyword_candidates`. The default searches every source, tests excluded.
+/// Restricts `keyword_candidates`. The default searches every source, tests included
+/// (`rank::score` down-ranks them).
 #[derive(Debug, Default, Clone)]
 pub struct Filter {
     /// Source names; empty means all.
     pub sources: Vec<String>,
     /// `Code` or `Knowledge` also match `both` sources; `None` or `Both` match everything.
     pub kind: Option<SourceKind>,
-    pub include_tests: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -252,23 +255,21 @@ impl Store {
              JOIN file f ON f.id = c.file_id
              JOIN source s ON s.id = f.source_id
              WHERE {cond}
-               AND (?2 IS NULL OR s.kind IN (?2, 'both'))
-               AND (?3 OR f.is_test = 0)"
+               AND (?2 IS NULL OR s.kind IN (?2, 'both'))"
         );
         let mut args = vec![
             arg,
             kind,
-            Value::Integer(filter.include_tests.into()),
             Value::Integer(limit.try_into().unwrap_or(i64::MAX)),
         ];
         if !filter.sources.is_empty() {
             let marks: Vec<String> = (0..filter.sources.len())
-                .map(|i| format!("?{}", i + 5))
+                .map(|i| format!("?{}", i + 4))
                 .collect();
             sql += &format!(" AND s.name IN ({})", marks.join(", "));
             args.extend(filter.sources.iter().cloned().map(Value::Text));
         }
-        sql += &format!(" ORDER BY {order} LIMIT ?4");
+        sql += &format!(" ORDER BY {order} LIMIT ?3");
         let mut st = self.db.prepare(&sql)?;
         st.query_map(rusqlite::params_from_iter(args), |r| {
             Ok(KeywordHit {

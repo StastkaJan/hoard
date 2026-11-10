@@ -86,7 +86,7 @@ Vectorize ids: first 32 hex chars of `blake3(source/path#ord)` (ids are length-l
 
 ## Retrieval pipeline (`hoard-core::search`)
 1. **Analyze query** — identifiers, quoted phrases, significant words.
-2. **Candidates** — keyword top 50 (FTS5 BM25) + vector top 50 + exact `symbol.name` hits. Filters (`sources`, `kind`, `lang`, `include_tests`) applied inside each candidate query.
+2. **Candidates** — keyword top 50 (FTS5 BM25) + vector top 50 + exact `symbol.name` hits. Filters (`sources`, `kind`, `lang`) applied inside each candidate query; tests stay candidates and are down-ranked unless `include_tests`.
 3. **Fuse** — Reciprocal Rank Fusion (k = 60). Boosts: exact identifier in chunk/symbol, definition over reference, src over tests, `type: decision|gotcha` notes slightly up for "why" questions.
 4. **Rerank** (optional, top 20) — `Embedder`-like `Reranker` port; off unless eval shows a gain.
 5. **Shape** — group by file, add neighbour chunks (`ord ± 1`) or the header chunk when `expand`, trim to token budget, return `path:start-end`, symbol, score, snippet.

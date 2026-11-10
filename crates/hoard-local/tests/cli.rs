@@ -206,3 +206,28 @@ fn own_crates_dir_is_neither_skipped_nor_redacted() {
     assert!(!stderr(&o).contains("(secret)"), "{}", stderr(&o));
     assert!(stdout(&o).contains("skipped 0"), "{}", stdout(&o));
 }
+
+#[test]
+fn missing_config_does_not_prune_the_index() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(src.path().join("x.txt"), "words\n").unwrap();
+    assert!(
+        hoard(home.path(), &["add", src.path().to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(hoard(home.path(), &["index"]).status.success());
+
+    let cfg = home.path().join("config.toml");
+    let saved = std::fs::read(&cfg).unwrap();
+    std::fs::remove_file(&cfg).unwrap();
+    let o = hoard(home.path(), &["index"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("prune"), "{}", stderr(&o));
+
+    std::fs::write(&cfg, saved).unwrap();
+    let list = stdout(&hoard(home.path(), &["sources"]));
+    let row: Vec<&str> = list.lines().nth(1).unwrap().split_whitespace().collect();
+    assert_eq!(row[3..5], ["1", "1"], "{list}");
+}

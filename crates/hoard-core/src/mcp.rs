@@ -20,6 +20,10 @@ const INVALID_PARAMS: i64 = -32602;
 
 const DEFAULT_LIMIT: u64 = 10;
 const MAX_LIMIT: u64 = 20;
+/// Longer queries are refused before analysis; no real question needs more.
+const MAX_QUERY_BYTES: usize = 1024;
+/// An un-ranged `read` returns at most this many lines, so one call cannot flood the context.
+const READ_LINES: usize = 400;
 
 type RpcResult = Result<Value, (i64, String)>;
 
@@ -109,7 +113,7 @@ fn tools(_caps: Caps) -> Value {
                     "source": { "type": "string", "description": "Source name, as shown by `search` or `sources`" },
                     "path": { "type": "string", "description": "Relative to the source root, e.g. src/main.rs" },
                     "start": { "type": "integer", "minimum": 1, "description": "First line (1-based), default 1" },
-                    "end": { "type": "integer", "minimum": 1, "description": "Last line (inclusive), default end of file" }
+                    "end": { "type": "integer", "minimum": 1, "description": "Last line (inclusive), default end of file. Without start and end, at most 400 lines are returned" }
                 },
                 "required": ["source", "path"],
                 "additionalProperties": false
@@ -177,6 +181,12 @@ async fn search(b: &impl Backend, args: Value) -> Result<String, String> {
     if a.query.trim().is_empty() {
         return Err("search: query is empty".into());
     }
+    // Not echoed: the query may be huge.
+    if a.query.len() > MAX_QUERY_BYTES {
+        return Err(format!(
+            "search: query is over {MAX_QUERY_BYTES} bytes; use a few words or identifiers"
+        ));
+    }
     let p = SearchParams {
         query: a.query,
         sources: a.sources,
@@ -230,7 +240,18 @@ struct ReadArgs {
 
 async fn read(b: &impl Backend, args: Value) -> Result<String, String> {
     let a: ReadArgs = parse("read", args)?;
-    b.read(&a.source, &a.path, a.start, a.end).await
+    let text = b.read(&a.source, &a.path, a.start, a.end).await?;
+    if a.start.is_some() || a.end.is_some() {
+        return Ok(text);
+    }
+    match text.match_indices('\n').nth(READ_LINES - 1) {
+        Some((cut, _)) if cut + 1 < text.len() => Ok(format!(
+            "{}\n[truncated at line {READ_LINES} of {}; pass start/end for more]",
+            &text[..cut],
+            text.lines().count()
+        )),
+        _ => Ok(text),
+    }
 }
 
 async fn sources(b: &impl Backend) -> Result<String, String> {
@@ -288,6 +309,10 @@ mod tests {
             _end: Option<u32>,
         ) -> Result<String, String> {
             match source {
+                "app" if path.starts_with("lines") => {
+                    let n: usize = path[5..].parse().unwrap();
+                    Ok((1..=n).map(|i| format!("l{i}\n")).collect())
+                }
                 "app" => Ok(format!("{path} from {}", start.unwrap_or(1))),
                 _ => Err(format!("no source named {source}")),
             }
@@ -440,6 +465,34 @@ mod tests {
         );
         assert!(!err);
         assert_eq!(text, "a from 3");
+    }
+
+    #[test]
+    fn huge_query_is_refused_fast_without_echo() {
+        let b = Fake { indexed: true };
+        let q = "zebra ".repeat(200 * 1024 / 6);
+        let t = std::time::Instant::now();
+        let (text, err) = call_tool(&b, "search", json!({ "query": q }));
+        assert!(t.elapsed().as_secs() < 1);
+        assert!(err && text.contains("1024 bytes"), "{text}");
+        assert!(!text.contains("zebra") && text.len() < 200, "{text}");
+        let (_, err) = call_tool(&b, "search", json!({ "query": "x".repeat(1024) }));
+        assert!(!err);
+    }
+
+    #[test]
+    fn unranged_read_is_capped_at_400_lines() {
+        let b = Fake { indexed: true };
+        let read = |args: Value| call_tool(&b, "read", args).0;
+        let t = read(json!({ "source": "app", "path": "lines1000" }));
+        assert_eq!(t.lines().count(), 401);
+        assert!(t.ends_with("\nl400\n[truncated at line 400 of 1000; pass start/end for more]"));
+        assert!(!t.contains("l401"));
+        // Exactly 400 lines, or an explicit range: unchanged.
+        let t = read(json!({ "source": "app", "path": "lines400" }));
+        assert!(t.ends_with("l400\n") && !t.contains("truncated"));
+        let t = read(json!({ "source": "app", "path": "lines1000", "start": 1 }));
+        assert_eq!(t.lines().count(), 1000);
     }
 
     #[test]

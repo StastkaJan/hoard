@@ -88,7 +88,6 @@ pub fn score(candidates: Vec<Candidate>, q: &Analyzed, include_tests: bool) -> V
         .into_iter()
         .map(|c| {
             let mut s: f64 = c.ranks.iter().map(|&(_, r)| rrf_term(r, RRF_K)).sum();
-            let ids = &q.identifiers;
             // Methods are named `Type.method`, so `method` also names their definition.
             let defines = |id: &String| {
                 c.symbol.as_deref().is_some_and(|sym| {
@@ -98,9 +97,9 @@ pub fn score(candidates: Vec<Candidate>, q: &Analyzed, include_tests: bool) -> V
                             .is_some_and(|head| head.ends_with('.'))
                 })
             };
-            if ids.iter().any(defines) {
+            if q.symbols.iter().any(defines) {
                 s *= DEFINITION_BOOST;
-            } else if ids.iter().any(|id| {
+            } else if q.identifiers.iter().any(|id| {
                 c.content.contains(id.as_str())
                     || c.symbol
                         .as_deref()

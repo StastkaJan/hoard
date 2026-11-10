@@ -19,6 +19,8 @@ const CANDIDATES: usize = 50;
 pub struct Services {
     sources: Vec<Source>,
     store: Store,
+    /// `sources` is the whole registry, so indexed sources missing from it may be dropped.
+    prune: bool,
 }
 
 /// What one `index` run did to one source.
@@ -51,15 +53,20 @@ fn db<T>(r: rusqlite::Result<T>) -> Result<T, String> {
 
 impl Services {
     /// Sources from `$HOARD_HOME/config.toml`, index at `$HOARD_HOME/hoard.db`.
+    /// A missing config.toml loads as empty; it must not prune (wipe) the index.
     pub fn local() -> Result<Self, String> {
-        let cfg = config::Config::load(&config::hoard_home().join("config.toml"))?;
-        Self::open(cfg.sources, &Store::default_path())
+        let path = config::hoard_home().join("config.toml");
+        let cfg = config::Config::load(&path)?;
+        let mut svc = Self::open(cfg.sources, &Store::default_path())?;
+        svc.prune = path.exists();
+        Ok(svc)
     }
 
     pub fn open(sources: Vec<Source>, db_path: &Path) -> Result<Self, String> {
         Ok(Self {
             sources,
             store: db(Store::open(db_path))?,
+            prune: true,
         })
     }
 
@@ -79,7 +86,7 @@ impl Services {
 
     /// Incrementally indexes one source, or all when `name` is `None`; one result per source,
     /// so a failing source does not stop the others. First drops indexed sources that are no
-    /// longer configured (e.g. removed from config.toml by hand).
+    /// longer configured (e.g. removed from config.toml by hand), unless config.toml is missing.
     pub fn index(
         &mut self,
         name: Option<&str>,
@@ -95,7 +102,7 @@ impl Services {
             ],
         };
         for stale in db(self.store.source_names())? {
-            if !self.sources.iter().any(|s| s.name == stale) {
+            if self.prune && !self.sources.iter().any(|s| s.name == stale) {
                 db(self.store.remove_source(&stale))?;
                 eprintln!("prune: {stale} (not in config)");
             }
@@ -167,13 +174,12 @@ impl Services {
         let filter = Filter {
             sources: opts.sources.clone(),
             kind: opts.kind,
-            include_tests: opts.include_tests,
         };
         let keyword = db(self
             .store
             .keyword_candidates(&analyzed.fts_terms, &filter, CANDIDATES))?;
         let mut symbol = Vec::new();
-        for id in &analyzed.identifiers {
+        for id in &analyzed.symbols {
             symbol.extend(db(self.store.symbol_candidates(id, &filter, CANDIDATES))?);
         }
         let mut by_id: HashMap<i64, Candidate> = HashMap::new();

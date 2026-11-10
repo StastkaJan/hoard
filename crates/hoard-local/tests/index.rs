@@ -151,24 +151,44 @@ fn search_finds_method_definition_by_symbol_and_honours_filters() {
         "fn t() { s.keyword_candidates(); }\n",
     )
     .unwrap();
+    // Short and dense in `store` + `open`: beats the long definition on BM25 alone.
+    fs::write(
+        src.path().join("cli.rs"),
+        "fn reopen() { let store = open(store); open(store) }\n",
+    )
+    .unwrap();
     let mut svc = services(src.path(), &home.path().join("hoard.db"));
     run(&mut svc);
 
     let opts = SearchOpts::default();
     let files = svc.search("keyword_candidates", &opts, 10).unwrap();
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    assert_eq!(paths, ["store.rs"]);
+    assert_eq!(
+        paths,
+        ["store.rs", "tests/store.rs"],
+        "tests down-ranked, not dropped"
+    );
     assert_eq!(
         files[0].hits[0].symbol.as_deref(),
         Some("Store.keyword_candidates")
     );
 
+    // Hits are in line order within a file; the best one is the highest score.
+    let files = svc.search("Store::open", &opts, 10).unwrap();
+    let best = files
+        .iter()
+        .flat_map(|f| &f.hits)
+        .max_by(|a, b| a.score.total_cmp(&b.score))
+        .unwrap();
+    assert_eq!(best.symbol.as_deref(), Some("Store.open"));
+
     let with_tests = SearchOpts {
         include_tests: true,
         ..opts
     };
-    let files = svc.search("keyword_candidates", &with_tests, 10).unwrap();
-    assert_eq!(files.len(), 2);
+    let test_score =
+        |o: &SearchOpts| svc.search("keyword_candidates", o, 10).unwrap()[1].hits[0].score;
+    assert!(test_score(&with_tests) > test_score(&SearchOpts::default()));
 
     let other = SearchOpts {
         sources: vec!["nope".into()],

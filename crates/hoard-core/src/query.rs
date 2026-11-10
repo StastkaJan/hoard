@@ -1,9 +1,18 @@
 //! Query analysis: split a search query into identifiers, quoted phrases and significant words.
 
+use std::collections::HashSet;
+
+/// Caps so a huge query costs one linear pass, not thousands of symbol lookups / FTS terms.
+const MAX_IDENTIFIERS: usize = 8;
+const MAX_FTS_TERMS: usize = 32;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Analyzed {
     /// Code-looking tokens in their original form (`getUserById`, `parse_args`, `Foo::bar`).
     pub identifiers: Vec<String>,
+    /// Names to look up as definitions: each identifier, plus `Type::method` / `Type->method`
+    /// as `Type.method` (how symbols are stored).
+    pub symbols: Vec<String>,
     /// Text inside double quotes, as written.
     pub phrases: Vec<String>,
     /// Remaining lowercase words minus stopwords.
@@ -42,7 +51,10 @@ pub fn analyze(query: &str) -> Analyzed {
             continue;
         }
         if is_identifier(tok) {
-            out.identifiers.push(tok.to_string());
+            if out.identifiers.len() < MAX_IDENTIFIERS && !out.identifiers.iter().any(|i| i == tok)
+            {
+                out.identifiers.push(tok.to_string());
+            }
             continue;
         }
         for w in tok.split(|c: char| !c.is_alphanumeric()) {
@@ -53,8 +65,9 @@ pub fn analyze(query: &str) -> Analyzed {
         }
     }
     let mut terms: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     let mut push = |t: String| {
-        if !t.is_empty() && !terms.contains(&t) {
+        if terms.len() < MAX_FTS_TERMS && !t.is_empty() && seen.insert(t.clone()) {
             terms.push(t);
         }
     };
@@ -71,6 +84,13 @@ pub fn analyze(query: &str) -> Analyzed {
         push(w.clone());
     }
     out.fts_terms = terms;
+    for id in &out.identifiers {
+        let dotted = id.replace("::", ".").replace("->", ".");
+        out.symbols.push(id.clone());
+        if dotted != *id {
+            out.symbols.push(dotted);
+        }
+    }
     out
 }
 
@@ -81,7 +101,7 @@ fn is_identifier(tok: &str) -> bool {
     let has_digit = tok.chars().any(|c| c.is_ascii_digit());
     (has_lower && inner_upper)
         || (tok.contains('_') && has_alpha)
-        || ((tok.contains('.') || tok.contains("::")) && has_alpha)
+        || ((tok.contains('.') || tok.contains("::") || tok.contains("->")) && has_alpha)
         || (has_digit && has_alpha)
 }
 
@@ -161,6 +181,9 @@ mod tests {
         assert_eq!(a.identifiers, s(&["Foo::bar"]));
         assert_eq!(a.fts_terms, s(&["foo::bar", "foo", "bar"]));
         assert_eq!(analyze("cfg.path").identifiers, s(&["cfg.path"]));
+        assert_eq!(a.symbols, s(&["Foo::bar", "Foo.bar"]));
+        assert_eq!(analyze("Foo->bar").symbols, s(&["Foo->bar", "Foo.bar"]));
+        assert_eq!(analyze("cfg.path").symbols, s(&["cfg.path"]));
     }
 
     #[test]
@@ -186,6 +209,26 @@ mod tests {
         );
         assert_eq!(analyze(""), Analyzed::default());
         assert_eq!(analyze("  ?? \"\" ").fts_terms, Vec::<String>::new());
+    }
+
+    #[test]
+    fn huge_query_is_capped_in_first_seen_order() {
+        // `id_N` identifiers and plain words spelled from N's digits (`bc` for 12).
+        let word = |i: u32| -> String {
+            let d = i.to_string();
+            d.bytes().map(|c| char::from(c - b'0' + b'a')).collect()
+        };
+        let q: String = (0..20_000)
+            .map(|i| format!("id_{i} {} ", word(i)))
+            .collect();
+        assert!(q.len() > 200_000);
+        let t = std::time::Instant::now();
+        let a = analyze(&q);
+        assert!(t.elapsed().as_secs() < 1);
+        assert_eq!(a.identifiers.len(), MAX_IDENTIFIERS);
+        assert_eq!(a.identifiers[..2], s(&["id_0", "id_1"]));
+        assert_eq!(a.fts_terms.len(), MAX_FTS_TERMS);
+        assert_eq!(a.fts_terms[..3], s(&["id_0", "id", "0"]));
     }
 
     #[test]

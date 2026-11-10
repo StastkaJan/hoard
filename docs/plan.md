@@ -21,7 +21,7 @@ Each step: run the tests → failing test → code → full check green → tick
 - [x] 1.4 Incremental indexer (hash compare) + `hoard index`. (verify: second run touches 0 files)
 - [x] 1.5 Core search: query analyzer, BM25 candidates, identifier boost, test down-rank, grouping; `hoard search`. (verify: eval baseline recorded)
 - [x] 1.6 Core MCP JSON-RPC + stdio surface with `search`, `read` (path guard), `sources`. (verify: path-escape tests; MCP Inspector lists tools and calls `search` over stdio; `claude mcp add hoard -- hoard mcp` manual run)
-- [ ] 1.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
+- [x] 1.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
 
 ## Milestone 2 — semantic + code intelligence
 - [ ] 2.1 `Embedder` impls: none, local ONNX, Ollama, OpenAI-compatible; model id in `meta`. (verify: fake embedder unit test; real model smoke)
@@ -74,3 +74,4 @@ Each step: run the tests → failing test → code → full check green → tick
 - 2026-11-10: Milestone 0 done (0.3 moved to v1.1). 0.r review: 6 findings, no high. Fixed: rust-toolchain.toml pin (1.99.1 + wasm target), stricter store:: grep, malformed cf-adapt markers fail, eval rejects empty expected / duplicate ids / unknown kind, path normalisation in scoring. Skipped: self-test for the check.sh register logic (verified by hand twice). Open: 0.1b Stop hook awaits user.
 - 2026-11-10: 1.1–1.5 done. Keyword-only eval baseline: Recall@5 0.86, MRR 0.70 (35 queries; misses are 5 natural-language queries). Eval index (4 sources, ~2.5k files): 8 s release / 38 s debug first run, 0.45 s incremental.
 - 2026-11-10: 1.6 code done (box open until the manual `claude mcp add hoard -- hoard mcp` run). Hand-rolled MCP in `hoard-core::mcp` (handshake revisions 2025-11-25..2024-11-05; stateless 2026-07-28 not yet), `ports::Backend` (CF2 active), `hoard mcp` stdio, `read` guard. Inspector CLI 2.13.0 lists tools and calls search/read/sources. Eval unchanged: Recall@5 0.86, MRR 0.70.
+- 2026-11-10: Milestone 1 done. 1.r review: 13 findings (1 high: secret patterns). Fixed: secret coverage + line redaction, missing-root isolation, config pruning (guarded), query/read caps, Type::method lookup, tests down-ranked not filtered, porter stemming. Skipped: hardlink escape detection (low). Eval: Recall@5 0.86, MRR 0.70 → 0.75 (stemming). Open: `claude mcp add` manual run (user), 0.1b Stop hook (user).

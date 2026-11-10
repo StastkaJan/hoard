@@ -225,17 +225,15 @@ fn filters_by_source_kind_and_tests() {
 
     let mut all = paths(&s, &["widget"], &Filter::default());
     all.sort();
+    // Tests are candidates too; ranking down-ranks them.
     assert_eq!(
         all,
-        ["code:lib.rs", "kb:w.md", "mix:m.md"],
-        "tests excluded"
+        ["code:lib.rs", "code:lib_test.rs", "kb:w.md", "mix:m.md"]
     );
-
-    let with_tests = Filter {
-        include_tests: true,
-        ..Filter::default()
-    };
-    assert_eq!(paths(&s, &["widget"], &with_tests).len(), 4);
+    let hits = s
+        .keyword_candidates(&["widget".into()], &Filter::default(), 10)
+        .unwrap();
+    assert!(hits.iter().any(|h| h.is_test && h.path == "lib_test.rs"));
 
     let only = Filter {
         sources: vec!["kb".into(), "nope".into()],
@@ -249,7 +247,7 @@ fn filters_by_source_kind_and_tests() {
     };
     let mut got = paths(&s, &["widget"], &code);
     got.sort();
-    assert_eq!(got, ["code:lib.rs", "mix:m.md"]);
+    assert_eq!(got, ["code:lib.rs", "code:lib_test.rs", "mix:m.md"]);
 }
 
 #[test]
@@ -274,5 +272,31 @@ fn on_disk_open_twice_and_migrations_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
+}
+
+#[test]
+fn migration_2_reindexes_existing_rows_with_stemming() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hoard.db");
+    let v1 = rusqlite::Connection::open(&path).unwrap();
+    v1.execute_batch(include_str!("../src/store/0001_init.sql"))
+        .unwrap();
+    v1.execute_batch(
+        "PRAGMA user_version = 1;
+         INSERT INTO source(id, name, root, kind) VALUES (1, 'a', '/a', 'code');
+         INSERT INTO file(id, source_id, path, lang, hash) VALUES (1, 1, 'p.rs', 'rust', 'h');
+         INSERT INTO chunk(file_id, ord, kind, start_line, end_line, content)
+             VALUES (1, 0, 'function', 1, 2, 'parsing the arguments');",
+    )
+    .unwrap();
+    drop(v1);
+    let mut s = Store::open(&path).unwrap();
+    // Old row, stemmed: `parse` matches `parsing`.
+    assert_eq!(paths(&s, &["parse"], &Filter::default()), ["a:p.rs"]);
+    // Triggers still keep the index in step.
+    s.replace_file(&file("a", "p.rs", "h2", false), &chunks(&["other"]))
+        .unwrap();
+    assert!(paths(&s, &["parse"], &Filter::default()).is_empty());
+    assert_eq!(paths(&s, &["other"], &Filter::default()), ["a:p.rs"]);
 }
