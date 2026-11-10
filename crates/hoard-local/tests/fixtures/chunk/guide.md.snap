@@ -1,0 +1,8 @@
+0 header - 1-4 | ---
+1 section - 6-6 | Intro paragraph before any heading.
+2 section Guide 8-10 | # Guide
+3 section Install 12-19 | ## Install
+4 section Windows 21-27 | ### Windows
+5 section Configuration reference 29-108 | ## Configuration reference
+6 section Configuration reference 109-116 | ## Configuration reference
+7 section FAQ 118-120 | ## FAQ

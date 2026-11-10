@@ -1,0 +1,8 @@
+0 header - 1-6 | //! A tiny SQL lexer used as a chunker fixture.
+1 type Token 8-14 | /// One lexed token.
+2 type Lexer 16-20 | /// Lexer state over one input string.
+3 impl Lexer 22-35 | impl<'a> Lexer<'a> {
+4 impl Token 37-41 | impl fmt::Display for Token {
+5 function keyword 43-122 | /// Maps an upper-case word to its keyword, if it is one.
+6 function keyword 123-135 | pub fn keyword(word: &str) -> Option<&'static str> {
+7 function counts 137-143 | pub fn counts(words: &[&str]) -> HashMap<String, usize> {

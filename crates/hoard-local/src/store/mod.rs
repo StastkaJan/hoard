@@ -1,0 +1,245 @@
+//! SQLite index: schema, migrations, per-file replace and keyword candidates.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use hoard_core::model::{Chunk, File, Source, SourceKind};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, Result, TransactionBehavior, params};
+
+/// Applied in order; `PRAGMA user_version` = number applied. Never edit a shipped entry, append.
+const MIGRATIONS: &[&str] = &[include_str!("0001_init.sql")];
+
+pub struct Store {
+    db: Connection,
+}
+
+/// Restricts `keyword_candidates`. The default searches every source, tests excluded.
+#[derive(Debug, Default, Clone)]
+pub struct Filter {
+    /// Source names; empty means all.
+    pub sources: Vec<String>,
+    /// `Code` or `Knowledge` also match `both` sources; `None` or `Both` match everything.
+    pub kind: Option<SourceKind>,
+    pub include_tests: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeywordHit {
+    pub chunk_id: i64,
+    pub source: String,
+    pub path: String,
+    pub lang: String,
+    pub is_test: bool,
+    pub kind: String,
+    pub symbol: Option<String>,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub content: String,
+    /// SQLite `bm25()`: lower (more negative) is better.
+    pub bm25: f64,
+}
+
+impl Store {
+    /// `$HOARD_HOME/hoard.db`.
+    pub fn default_path() -> PathBuf {
+        crate::config::hoard_home().join("hoard.db")
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            // A missing dir surfaces as SQLITE_CANTOPEN below; no need to report it twice.
+            let _ = std::fs::create_dir_all(dir);
+        }
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut db: Connection) -> Result<Self> {
+        db.busy_timeout(Duration::from_secs(5))?;
+        // In-memory databases answer "memory"; that is fine.
+        db.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        // IMMEDIATE + re-read inside: two processes opening a fresh DB migrate once.
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        for (i, sql) in (1..).zip(MIGRATIONS).skip_while(|(i, _)| *i <= version) {
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", i)?;
+        }
+        tx.commit()?;
+        Ok(Self { db })
+    }
+
+    /// Insert or update by name; returns the source id.
+    pub fn upsert_source(&self, s: &Source) -> Result<i64> {
+        self.db.query_row(
+            "INSERT INTO source(name, root, kind, writable, auto_approve, push)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(name) DO UPDATE SET root = excluded.root, kind = excluded.kind,
+                 writable = excluded.writable, auto_approve = excluded.auto_approve,
+                 push = excluded.push
+             RETURNING id",
+            params![
+                s.name,
+                s.root,
+                s.kind.as_str(),
+                s.writable,
+                s.auto_approve,
+                s.push
+            ],
+            |r| r.get(0),
+        )
+    }
+
+    /// Deletes the source and, by cascade, its files, chunks and FTS rows. Unknown names are a no-op.
+    pub fn remove_source(&self, name: &str) -> Result<()> {
+        self.db
+            .execute("DELETE FROM source WHERE name = ?1", [name])
+            .map(drop)
+    }
+
+    /// `path -> hash` of every indexed file in the source.
+    pub fn file_hashes(&self, source: &str) -> Result<HashMap<String, String>> {
+        let mut st = self.db.prepare(
+            "SELECT f.path, f.hash FROM file f JOIN source s ON s.id = f.source_id WHERE s.name = ?1",
+        )?;
+        st.query_map([source], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    }
+
+    /// Replaces `file` and all its chunks in one transaction. `file.source` must exist.
+    pub fn replace_file(&mut self, file: &File, chunks: &[Chunk]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let source_id: i64 = tx.query_row(
+            "SELECT id FROM source WHERE name = ?1",
+            [&file.source],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "DELETE FROM file WHERE source_id = ?1 AND path = ?2",
+            params![source_id, file.path],
+        )?;
+        let file_id: i64 = tx.query_row(
+            "INSERT INTO file(source_id, path, lang, hash, is_test) VALUES (?1, ?2, ?3, ?4, ?5)
+             RETURNING id",
+            params![source_id, file.path, file.lang, file.hash, file.is_test],
+            |r| r.get(0),
+        )?;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO chunk(file_id, ord, kind, symbol, start_line, end_line, content)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for c in chunks {
+                st.execute(params![
+                    file_id,
+                    c.ord,
+                    c.kind,
+                    c.symbol,
+                    c.start_line,
+                    c.end_line,
+                    c.content
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Unknown paths are a no-op.
+    pub fn delete_file(&self, source: &str, path: &str) -> Result<()> {
+        self.db
+            .execute(
+                "DELETE FROM file WHERE path = ?2
+                 AND source_id = (SELECT id FROM source WHERE name = ?1)",
+                [source, path],
+            )
+            .map(drop)
+    }
+
+    /// `(files, chunks)` in the source; `None` if it is not in the index.
+    pub fn counts(&self, source: &str) -> Result<Option<(i64, i64)>> {
+        self.db
+            .query_row(
+                "SELECT (SELECT count(*) FROM file f WHERE f.source_id = s.id),
+                        (SELECT count(*) FROM chunk c JOIN file f ON f.id = c.file_id
+                         WHERE f.source_id = s.id)
+                 FROM source s WHERE s.name = ?1",
+                [source],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+    }
+
+    /// BM25 top `limit` chunks matching any of `terms`, best first. Terms are matched literally.
+    pub fn keyword_candidates(
+        &self,
+        terms: &[String],
+        filter: &Filter,
+        limit: usize,
+    ) -> Result<Vec<KeywordHit>> {
+        let Some(expr) = match_expr(terms) else {
+            return Ok(Vec::new());
+        };
+        let kind = match filter.kind {
+            None | Some(SourceKind::Both) => Value::Null,
+            Some(k) => Value::Text(k.as_str().into()),
+        };
+        let mut sql = String::from(
+            "SELECT c.id, s.name, f.path, f.lang, f.is_test, c.kind, c.symbol,
+                    c.start_line, c.end_line, c.content, bm25(chunk_fts) AS score
+             FROM chunk_fts
+             JOIN chunk c ON c.id = chunk_fts.rowid
+             JOIN file f ON f.id = c.file_id
+             JOIN source s ON s.id = f.source_id
+             WHERE chunk_fts MATCH ?1
+               AND (?2 IS NULL OR s.kind IN (?2, 'both'))
+               AND (?3 OR f.is_test = 0)",
+        );
+        let mut args = vec![
+            Value::Text(expr),
+            kind,
+            Value::Integer(filter.include_tests.into()),
+            Value::Integer(limit.try_into().unwrap_or(i64::MAX)),
+        ];
+        if !filter.sources.is_empty() {
+            let marks: Vec<String> = (0..filter.sources.len())
+                .map(|i| format!("?{}", i + 5))
+                .collect();
+            sql += &format!(" AND s.name IN ({})", marks.join(", "));
+            args.extend(filter.sources.iter().cloned().map(Value::Text));
+        }
+        sql += " ORDER BY score LIMIT ?4";
+        let mut st = self.db.prepare(&sql)?;
+        st.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok(KeywordHit {
+                chunk_id: r.get(0)?,
+                source: r.get(1)?,
+                path: r.get(2)?,
+                lang: r.get(3)?,
+                is_test: r.get(4)?,
+                kind: r.get(5)?,
+                symbol: r.get(6)?,
+                start_line: r.get(7)?,
+                end_line: r.get(8)?,
+                content: r.get(9)?,
+                bm25: r.get(10)?,
+            })
+        })?
+        .collect()
+    }
+}
+
+/// Each term as an FTS5 string (`"` doubled), OR-ed, so no input is FTS syntax. `None` if no terms.
+fn match_expr(terms: &[String]) -> Option<String> {
+    let quoted: Vec<String> = terms
+        .iter()
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect();
+    (!quoted.is_empty()).then(|| quoted.join(" OR "))
+}

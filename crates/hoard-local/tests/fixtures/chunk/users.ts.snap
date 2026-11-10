@@ -1,0 +1,8 @@
+0 header - 1-3 | // User lookups used as a chunker fixture.
+1 type User 5-8 | export interface User {
+2 type UserId 10-10 | export type UserId = User["id"];
+3 other - 12-12 | const CACHE = new Map<UserId, User>();
+4 function getUserById 14-21 | /** Fetch one user, cached. */
+5 class UserService 23-29 | export class UserService {
+6 function clearCache 31-33 | export function clearCache(): void {
+7 other - 35-35 | export default UserService;

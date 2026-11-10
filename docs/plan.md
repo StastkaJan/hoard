@@ -16,8 +16,8 @@ Each step: run the tests → failing test → code → full check green → tick
 
 ## Milestone 1 — local keyword search end to end
 - [x] 1.1 Config + sources: add/remove/list, ignore rules, secret filter in `hoard-core::secrets`. (verify: tests incl. `.env` and key lines skipped)
-- [ ] 1.2 Local store: schema + migrations, per-file replace transaction. (verify: reindex same file twice → no duplicates)
-- [ ] 1.3 Chunkers: markdown by heading, line-window fallback, then tree-sitter Rust/TS/JS/Python with signature-prepend split. (verify: golden-file tests)
+- [x] 1.2 Local store: schema + migrations, per-file replace transaction. (verify: reindex same file twice → no duplicates)
+- [x] 1.3 Chunkers: markdown by heading, line-window fallback, then tree-sitter Rust/TS/JS/Python with signature-prepend split. (verify: golden-file tests)
 - [ ] 1.4 Incremental indexer (hash compare) + `hoard index`. (verify: second run touches 0 files)
 - [ ] 1.5 Core search: query analyzer, BM25 candidates, identifier boost, test down-rank, grouping; `hoard search`. (verify: eval baseline recorded)
 - [ ] 1.6 Core MCP JSON-RPC + stdio surface with `search`, `read` (path guard), `sources`. (verify: path-escape tests; MCP Inspector lists tools and calls `search` over stdio; `claude mcp add hoard -- hoard mcp` manual run)
@@ -48,7 +48,7 @@ Each step: run the tests → failing test → code → full check green → tick
 - [ ] 4.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
 
 ## Milestone 5 — v1.1: Cloudflare Worker (after Milestone 6)
-- [ ] 5.0 Spike Worker: workers-rs hello with D1 (FTS5 `bm25()` query), Vectorize upsert/query with metadata filter through a `wasm-bindgen` extern (workers-rs has no Vectorize binding), Workers AI embedding; D1 accepts `STRICT` tables and enforces `PRAGMA foreign_keys` + FTS sync triggers; `wrangler dev`. (verify: one request returns a fused result; bundle size and CPU ms noted)
+- [ ] 5.0 Spike Worker: workers-rs hello with D1 (FTS5 `bm25()` query), Vectorize upsert/query with metadata filter through a `wasm-bindgen` extern (workers-rs has no Vectorize binding), Workers AI embedding; D1 accepts `STRICT` tables, enforces `PRAGMA foreign_keys`, and supports contentless-delete FTS5 + its triggers; `wrangler dev`. (verify: one request returns a fused result; bundle size and CPU ms noted)
 - [ ] 5.1 D1 migrations + `Index` over D1/Vectorize; Workers AI `Embedder`. (verify: `wrangler dev` integration test with fixture rows)
 - [ ] 5.2 Worker sync adapter (D1 `batch()`, Vectorize upsert/delete) behind the same `core::sync` handlers. (verify: the 4.3 push tests pass against `wrangler dev`)
 - [ ] 5.3 `/mcp` + `/api` + UI on the Worker with both tokens; `history` hidden via `Caps { git: false }`. (verify: no token → 401; MCP token cannot call `/sync/*`)

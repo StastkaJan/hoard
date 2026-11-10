@@ -1,0 +1,15 @@
+0 header - 1-6 | """Inventory service used as a chunker fixture."""
+1 class Item 9-13 | @dataclass
+2 class Inventory 16-19 | class Inventory:
+3 method Inventory.__init__ 21-23 |     def __init__(self):
+4 method Inventory.add 25-33 |     def add(self, item):
+5 method Inventory.remove 35-46 |     def remove(self, sku, qty):
+6 method Inventory.low_stock 48-50 |     def low_stock(self):
+7 method Inventory.total 52-54 |     @property
+8 method Inventory.parse_line 56-60 |     @staticmethod
+9 method Inventory.load 62-74 |     def load(self, lines):
+10 method Inventory.dump 76-81 |     def dump(self):
+11 method Inventory.undo 83-92 |     def undo(self):
+12 method Inventory.report 94-102 |     def report(self):
+13 function main 105-108 | def main():
+14 other - 111-112 | if __name__ == "__main__":

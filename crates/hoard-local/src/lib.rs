@@ -1,4 +1,6 @@
 //! Local host adapter: config, file walking and (later) the index, MCP and HTTP surfaces.
 
 pub mod config;
+pub mod ingest;
 pub mod sources;
+pub mod store;

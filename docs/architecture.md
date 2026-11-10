@@ -40,7 +40,7 @@ crates/
     compose.rs           composition root: builds every service once from config
     config.rs            ~/.hoard/config.toml, sources registry
     ingest/              walker (ignore crate) → secret filter → hasher → chunker → embedder → store; watcher (notify)
-      chunk/             treesitter.rs, markdown.rs, lines.rs (Chunker trait, registry by extension)
+      chunk/             treesitter.rs, markdown.rs, lines.rs (plain functions, dispatch by language in chunk_file)
       symbols.rs         tree-sitter tag queries → defs/refs; repo map ranking
     embed/               local ONNX, ollama, openai-compatible, none  (impl core::Embedder)
     store/               rusqlite (bundled, FTS5) + sqlite-vec; schema, migrations (impl core::Index)
@@ -71,7 +71,7 @@ file(id PK, source_id → source ON DELETE CASCADE, path, lang, hash, mtime, is_
      content NULL)                       -- UNIQUE(source_id, path); content only for pushed sources on a remote
 chunk(id PK, file_id → file ON DELETE CASCADE, ord, kind, symbol, start_line, end_line, content)
                                          -- UNIQUE(file_id, ord); neighbours are ord ± 1
-chunk_fts                                -- FTS5, external content = chunk; AFTER INSERT/UPDATE/DELETE triggers on chunk keep it in sync
+chunk_fts                                -- FTS5 contentless-delete (content='', contentless_delete=1) over content, symbol, path; triggers on chunk insert/update (path copied from file) and delete by rowid. Not external content: cascaded deletes cannot reliably supply the old path. Needs SQLite ≥ 3.43; D1 support checked in v1.1 spike 5.0
 chunk_vec                                -- SQLite hosts only, sqlite-vec(chunk_id, embedding float[N]); AFTER DELETE trigger on chunk removes the row
 symbol(id PK, file_id → file ON DELETE CASCADE, name, kind, parent, signature, start_line, end_line, doc)
 ref(id PK, file_id → file ON DELETE CASCADE, name, line, ctx)          -- name-match references
