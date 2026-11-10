@@ -6,4 +6,6 @@
 
 pub mod eval;
 pub mod model;
+pub mod query;
+pub mod rank;
 pub mod secrets;

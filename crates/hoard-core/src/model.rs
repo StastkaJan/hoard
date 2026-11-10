@@ -66,3 +66,6 @@ pub struct Chunk {
     pub end_line: u32,
     pub content: String,
 }
+
+/// Store row id of a chunk (SQLite rowid locally, D1 id on the Worker).
+pub type ChunkId = i64;
