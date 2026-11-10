@@ -60,24 +60,28 @@ eval/                    queries.yaml + runner (`hoard eval`)
 ```
 **Dependency rule:** `hoard-local`, `hoard-worker` → `hoard-core`; never the other way; the two shells never depend on each other. Inside `hoard-local`: `surfaces → compose::Services → (ingest | git | store | embed)`; surfaces never name `store::` (checked by `check.sh` grep — fitness function).
 
-**Why the core is I/O-free:** it must compile to `wasm32-unknown-unknown`, and it keeps ranking identical in both modes so one eval covers both. tree-sitter, git, file walking and SQLite stay native-only in `hoard-local`; the Worker never parses code.
+**Why the core is I/O-free:** it must compile to `wasm32-unknown-unknown`, and it keeps ranking identical on every host so one eval covers all. tree-sitter, git, file walking and SQLite stay native-only in `hoard-local`; the Worker never parses code.
 
 ## Data model
-Same logical tables in SQLite and D1. `file.content` is filled only for pushed sources on a remote (CF4); vectors live in sqlite-vec on SQLite hosts, Vectorize on the Worker.
+Same logical tables in SQLite and D1. All tables `STRICT`, `PRAGMA foreign_keys = ON` (spike 0.3 checks that D1 accepts both). Deleting a source or file cascades, so per-file replace and `hoard remove` cannot leave orphans.
 ```sql
-source(id, name, root, kind, writable, auto_approve, push, created_at)
-file(id, source_id, path, lang, hash, mtime, is_test, indexed_at, content?)          -- unique(source_id, path)
-chunk(id, file_id, ord, kind, symbol, start_line, end_line, content, prev_id, next_id)
-chunk_fts  -- FTS5 over chunk.content + symbol + path (external content = chunk)
-chunk_vec  -- local only, sqlite-vec: chunk_id, embedding float[N]
-symbol(id, file_id, name, kind, parent, signature, start_line, end_line, doc)
-ref(id, file_id, name, line, ctx)                                          -- name-match references
-note(file_id, title, type, tags_json, links_json)
-proposal(id, source_id, path, base_hash, content, reason, author, status, created_at, decided_at)
-                                                                           -- git hosts: content on the branch; base_hash + content used only on gitless hosts (CF3)
-meta(key, value)                                                           -- schema version, embed model id + dim
+source(id INTEGER PK, name TEXT UNIQUE, root, kind CHECK (kind IN ('code','knowledge','both')),
+       writable, auto_approve, push, created_at)
+file(id PK, source_id → source ON DELETE CASCADE, path, lang, hash, mtime, is_test, indexed_at,
+     content NULL)                       -- UNIQUE(source_id, path); content only for pushed sources on a remote
+chunk(id PK, file_id → file ON DELETE CASCADE, ord, kind, symbol, start_line, end_line, content)
+                                         -- UNIQUE(file_id, ord); neighbours are ord ± 1
+chunk_fts                                -- FTS5, external content = chunk; AFTER INSERT/UPDATE/DELETE triggers on chunk keep it in sync
+chunk_vec                                -- SQLite hosts only, sqlite-vec(chunk_id, embedding float[N]); AFTER DELETE trigger on chunk removes the row
+symbol(id PK, file_id → file ON DELETE CASCADE, name, kind, parent, signature, start_line, end_line, doc)
+ref(id PK, file_id → file ON DELETE CASCADE, name, line, ctx)          -- name-match references
+note(file_id PK → file ON DELETE CASCADE, title, type, tags_json, links_json)
+proposal(id TEXT PK /* ulid */, source_id → source ON DELETE CASCADE, path, base_hash, content, reason, author,
+         status CHECK (status IN ('open','approved','rejected','applied','conflict')), created_at, decided_at)
+                                         -- owner host: content lives on the git branch; remote: content + base_hash in the row
+meta(key PK, value)                      -- schema version, embed model id + dim
 ```
-Re-indexing a file = one transaction: delete its chunks/symbols/refs, insert new. Embedding model id in `meta`; mismatch → rebuild vectors only.
+Re-indexing a file = one transaction: delete the `file` row's children (cascade + triggers), insert new. Embedding model id in `meta`; mismatch → rebuild vectors only. On SQLite hosts that means rebuilding `chunk_vec`; on the Worker a Vectorize index's dimension is fixed at creation, so a model change means a new index and a binding switch.
 Vectorize ids: first 32 hex chars of `blake3(source/path#ord)` (ids are length-limited). Metadata `source`, `kind`, `lang`, `is_test` with metadata indexes created at deploy so filters work.
 
 ## Retrieval pipeline (`hoard-core::search`)
@@ -85,18 +89,18 @@ Vectorize ids: first 32 hex chars of `blake3(source/path#ord)` (ids are length-l
 2. **Candidates** — keyword top 50 (FTS5 BM25) + vector top 50 + exact `symbol.name` hits. Filters (`sources`, `kind`, `lang`, `include_tests`) applied inside each candidate query.
 3. **Fuse** — Reciprocal Rank Fusion (k = 60). Boosts: exact identifier in chunk/symbol, definition over reference, src over tests, `type: decision|gotcha` notes slightly up for "why" questions.
 4. **Rerank** (optional, top 20) — `Embedder`-like `Reranker` port; off unless eval shows a gain.
-5. **Shape** — group by file, add `prev/next` or header chunk when `expand`, trim to token budget, return `path:start-end`, symbol, score, snippet.
+5. **Shape** — group by file, add neighbour chunks (`ord ± 1`) or the header chunk when `expand`, trim to token budget, return `path:start-end`, symbol, score, snippet.
 
 ## Key flows
 - **Index (local)** — `git ls-files` when a repo, else walk with ignore rules → skip secrets, binaries, files > 1 MB → hash compare → chunk + symbols → batch embed → one transaction per file.
 - **Watch** — `notify` per source, 1 s debounce, same per-file path.
-- **Propose (local)** — guard path inside the KB → branch `proposal/<ulid>` from main in a worktree → write → commit (author = MCP client name) → `proposal` row. Approve = merge to main + reindex. Reject = delete branch.
+- **One indexer per machine** — every client session spawns its own `hoard mcp`, so several processes share one DB. The process holding an OS-level file lock (`fs4`/`fd-lock`, not a PID file, so a crashed holder releases it on every OS) on `~/.hoard/index.lock` is the indexer: it runs the watcher, background indexing and all index writes. Others open the DB read-only (WAL, `busy_timeout`) and try the lock lazily on each request, so if the indexer exits the next active process takes over. With no indexer running, `search` returns keyword hits with `partial: true` and a hint to run `hoard index`.
+- **Propose (owner host)** — for sources whose root is on this host's disk (Local, or a Server's own sources): guard path inside the KB → branch `proposal/<ulid>` from main in a worktree → write → commit (author = MCP client name) → `proposal` row. Approve = merge to main + reindex. Reject = delete branch.
 - **Push** — per source: `POST /sync/manifest {source, [(path, hash)]}` → remote answers `{need: [path], delete: [path]}` → client sends `POST /sync/files` in batches (`batch_files`, default 50 — CF5) `{file, content, chunks, symbols, refs, note}` → `core::sync` applies it through `Index` + `Embedder`. Idempotent on `(source, path, hash)`; safe to re-run after a failure.
   - Server adapter: one SQLite transaction per batch, local embedder.
   - Worker adapter: one D1 `batch()` per request (counts as one query against the per-invocation limit; one row per statement because of the 100-bound-parameter cap), Workers AI in a few calls, one Vectorize upsert (≤ 1000), then delete stale vector ids.
-- **Propose (host with git)** — Local and Server use the git flow above.
-- **Propose (gitless host, CF3)** — guard path against the source's known files/KB prefix → `proposal` row with full content + `base_hash`. Review in web UI marks `approved|rejected`.
-- **Pull** — `GET /sync/proposals?status=approved` → for each: local proposal branch + commit + merge (same code as local approve; if `base_hash` ≠ current file hash, keep the branch and report a conflict) → `POST /sync/proposals/<id>/applied` → reindex → push.
+- **Propose (pushed source, any remote)** — a pushed source belongs to the machine that pushed it, so no remote (Server or Worker) commits to git for it. Guard path against the source's known files/KB prefix → `proposal` row with full content + `base_hash`. Review in the web UI marks `approved|rejected`.
+- **Pull** — `GET /sync/proposals?status=approved` → for each: if main already has a commit with trailer `Hoard-Proposal: <id>`, skip to the ack; else local proposal branch + commit + merge carrying that trailer (same code as local approve; if `base_hash` ≠ current file hash, keep the branch and mark `conflict`) → `POST /sync/proposals/<id>/applied` (idempotent) → reindex → push. A crash between merge and ack cannot replay the merge.
 
 ## Host traps
 Cloudflare items below are contained in `hoard-worker` unless tagged with a CF id (see `portability.md`).

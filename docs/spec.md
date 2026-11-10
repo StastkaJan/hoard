@@ -19,7 +19,7 @@ One Rust codebase, two host adapters, three ways to run it (ADR 0001, 0004, 0006
 | Storage | SQLite file (FTS5 + sqlite-vec) | same | D1 (FTS5) + Vectorize |
 | Embeddings | local ONNX, Ollama, OpenAI-compatible, or none | same | Workers AI |
 | Indexing | own disk | own disk and/or `hoard push` from other machines | `hoard push` only |
-| Proposals | git branches in the KB repo | same | D1 rows; `hoard pull` replays approved ones into git |
+| Proposals | git branches in the KB repo | own sources: git; pushed sources: rows, replayed by `hoard pull` | rows (D1), replayed by `hoard pull` |
 | `history` tool | yes | for sources on its own disk | no |
 | Web UI | `http://127.0.0.1:7777` | `https://<host>/` | `https://<worker>/` |
 
@@ -27,21 +27,21 @@ Local works on its own. Server and Worker are both **remotes**: optional, fed by
 
 ## Concepts
 - **Source** — a registered folder. Kind `code` (a repo) or `knowledge` (markdown folder); a repo with `docs/` is both. Flag `push: true` sends it to the configured remote (default off: nothing leaves the machine unless asked).
-- **Chunk** — indexed unit. Code: tree-sitter definition (function/class/method) or line-window fallback, plus one file-header chunk (imports, top comments). Markdown: heading section. Carries path, line range, symbol, language, `prev/next` ids, `is_test`.
+- **Chunk** — indexed unit. Code: tree-sitter definition (function/class/method) or line-window fallback, plus one file-header chunk (imports, top comments). Markdown: heading section. Carries path, line range, symbol, language, `ord` (neighbours are `ord ± 1`), `is_test`.
 - **Symbol** — definition (name, kind, file, range, signature, parent) and references (file, line) from tree-sitter tag queries.
 - **Note** — markdown with frontmatter (`title`, `tags`, `type: note|decision|howto|gotcha|skill`, `sources`, `links`). Lives in the KB repo (git, default `~/.hoard/kb`) or a registered knowledge folder.
-- **Proposal** — an agent-written note or note edit, held aside (git branch where the host has git, a row on the Worker) until a human approves or rejects it.
+- **Proposal** — an agent-written note or note edit, held aside until a human approves or rejects it: a git branch on the host that owns the source, or a row on a remote for pushed sources (replayed into git by `hoard pull`).
 
 ## In scope (v1)
 1. Register/unregister sources (CLI + `~/.hoard/config.toml`). Each source keeps its own rows; no cross-source collisions.
 2. Indexing: `.gitignore` + default ignores, secret filter, content-hash incremental reindex, file watcher, `hoard index`.
-3. Chunking: tree-sitter for Rust, TS/JS, Python, Go, Java, C/C++, C#; markdown by heading; line-window fallback; long definitions split with the signature prepended to each part; no overlap.
+3. Chunking: tree-sitter for Rust, TS/JS, Python (Go, Java, C/C++, C# after v1 unless the eval repos need them; line-window fallback meanwhile); markdown by heading; line-window fallback; long definitions split with the signature prepended to each part; no overlap.
 4. Retrieval: BM25 + vector fused with RRF, identifier boost, test-file down-rank (opt-in include), optional rerank, grouped by file, adjacent-chunk expansion. Same ranking code on every host.
 5. Code intelligence: definitions, references/callers, file outline, repo map (symbols ranked by reference count, token-budgeted), git log/blame (hosts with git, sources with a repo).
 6. Knowledge: read/list/search notes, backlinks, tags; skills exposed as MCP prompts.
 7. Write-back: `propose` → proposal; review (CLI + web UI) shows diff, approve, reject. Direct write only for sources with `auto_approve`.
 8. Surfaces: MCP, CLI, minimal web UI (search, browse, review) — ADR 0005.
-9. Remote: `hoard serve --public` on any host, or the Worker; `hoard push` syncs pushed sources to the remote; `hoard pull` applies approved Worker proposals to git.
+9. Remote: `hoard serve --public` on any host, or the Worker; `hoard push` syncs pushed sources to the remote; `hoard pull` applies approved remote proposals to git on the owning machine.
 10. Works with **no network** (local, keyword-only) if no model is available.
 
 ## Out of scope (v1)
@@ -77,7 +77,7 @@ hoard review [list|show <id>|approve <id>|reject <id>]
 hoard mcp                     # stdio
 hoard serve [--port 7777] [--public]   # HTTP MCP + web UI (+ /sync/* when --public)
 hoard push [<name>]           # sync pushed sources to the remote
-hoard pull                    # approved Worker proposals → KB git repo
+hoard pull                    # approved remote proposals → git on this machine
 hoard eval [--mode bm25|vector|hybrid]
 ```
 
@@ -104,6 +104,7 @@ push = false
 ```
 
 ## Behaviour
+- When several `hoard mcp`/`serve` processes run on one machine, then exactly one (holder of the OS lock on `~/.hoard/index.lock`) runs the watcher and writes; the others read, and one of them takes over if the holder exits.
 - When an agent calls `search` before a source is indexed, then Hoard indexes in the background and answers from keyword search now, flagging `partial: true`.
 - When a file changes on disk, then its chunks and symbols are replaced within 5 s and nothing else is re-embedded.
 - When the embedding model changes, then vectors are rebuilt; FTS rows and symbols are kept.
@@ -122,7 +123,7 @@ push = false
 - [ ] `symbol` finds the definition for 95 % of sampled defined names; `references` returns the call sites grep finds.
 - [ ] `read` path-escape tests all refused.
 - [ ] `claude mcp add hoard -- hoard mcp` works; an agent answers "where is X handled and why" using `search` + `history` + `note`.
-- [ ] Propose → review → approve round trip locally (CLI + web UI), on a Server (web UI), and on the Worker (web UI → `hoard pull`); reject leaves main untouched.
+- [ ] Propose → review → approve round trip locally (CLI + web UI), on a Server (web UI), and for pushed sources on a remote (web UI → `hoard pull`, re-run after a crash does not merge twice); reject leaves main untouched.
 - [ ] Works offline (keyword-only) with no model downloaded.
 - [ ] `.env` and key-like files are never in the local index or on a remote (test).
 - [ ] Deleting `crates/hoard-worker` leaves `check.sh` green apart from the worker steps (portability rule 1).
@@ -132,4 +133,4 @@ push = false
 1. Remote auth: **bearer token for v1** vs OAuth now. Claude Code, Codex and Cursor send headers. claude.ai custom connectors accept a fixed `authorization: Bearer …` request header, but that option is beta and only on some accounts (checked 2026-11-10); without it claude.ai needs OAuth. → token first; OAuth only if the account lacks request headers (plan 5.7).
 2. MCP library: **hand-rolled JSON-RPC in `hoard-core`** (small, compiles to wasm) vs the official Rust SDK `rmcp` (no documented wasm32 support found; check in spike 0.3 whether its model types build for `wasm32-unknown-unknown`; use them if they do).
 3. Embedding model: pick by eval, not by name. Hosts may differ (vectors never cross between hosts; each embeds its own chunks and queries).
-4. Worker file content (CF4): **D1 `file.content`** (one store, files ≤ 1 MB) vs R2. Move to R2 only if D1 size limits bite.
+4. Worker file content: **D1 `file.content`** (one store, files ≤ 1 MB) vs R2. Move to R2 only if D1 size limits bite.
