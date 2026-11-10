@@ -1,0 +1,13 @@
+[package]
+name = "hoard-local"
+version.workspace = true
+edition.workspace = true
+description = "Local knowledge base and code intelligence for AI agents"
+
+[[bin]]
+name = "hoard"
+path = "src/main.rs"
+
+[dependencies]
+hoard-core = { path = "../hoard-core" }
+clap = { version = "4", features = ["derive"] }

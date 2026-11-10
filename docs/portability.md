@@ -17,7 +17,7 @@ Both are thin adapters over `hoard-core`. Anything a host can or cannot do is re
    // cf-adapt(CF2): no Send bound because Workers futures are !Send. Remove: add `+ Send`, drop LocalSet.
    ```
    One id per adaptation; the same id may mark several places.
-3. `check.sh` fails if a `cf-adapt(CFn)` id in code has no row here, or a row with status `active` has no marker in code (fitness function, so the register stays true).
+3. `check.sh` fails if a `cf-adapt(CFn)` id in code has no `active` row here, or a row with status `active` has no marker in code (fitness function, so the register stays true). Status `active` means the marker must exist in code; `planned` means not in code yet: flip it to `active` in the same change that adds the marker.
 4. A new adaptation needs a reason it cannot stay inside `hoard-worker`. If it can, put it there.
 
 ## Removing Cloudflare support
@@ -29,8 +29,8 @@ Both are thin adapters over `hoard-core`. Anything a host can or cannot do is re
 | Id | Where | What and why | How to remove | Status |
 |---|---|---|---|---|
 | CF1 | `hoard-core` (whole crate), `check.sh` wasm build of `hoard-core` | Core has no I/O and builds for `wasm32-unknown-unknown` so the Worker can reuse it. | Drop the wasm build step from `check.sh`. Optional: keep the no-I/O rule anyway; it keeps ranking testable. | active |
-| CF2 | `hoard-core::ports` traits; `hoard-local` runtime setup | Async traits carry no `Send` bound (Workers futures are `!Send`); a current-thread `LocalSet` fallback if axum needs it. | Add `+ Send` to the trait futures; use the multi-thread runtime; delete the `LocalSet` fallback. | active |
-| CF5 | `hoard-local::remote` push client (`batch_files` default 50) | Small sync batches because of D1 per-request query limits and Workers Free CPU. | Raise the default or make the batch size a server-announced value. | active |
+| CF2 | `hoard-core::ports` traits; `hoard-local` runtime setup | Async traits carry no `Send` bound (Workers futures are `!Send`); a current-thread `LocalSet` fallback if axum needs it. | Add `+ Send` to the trait futures; use the multi-thread runtime; delete the `LocalSet` fallback. | planned |
+| CF5 | `hoard-local::remote` push client (`batch_files` default 50) | Small sync batches because of D1 per-request query limits and Workers Free CPU. | Raise the default or make the batch size a server-announced value. | planned |
 
 Retired ids (never reuse): CF3 (proposals as rows + `hoard pull`) and CF4 (`file.content` on remotes). Both turned out to be needed by any remote holding pushed sources, so they are remote design (ADR 0003, architecture), not Cloudflare adaptations.
 

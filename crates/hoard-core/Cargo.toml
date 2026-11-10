@@ -1,0 +1,6 @@
+[package]
+name = "hoard-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

@@ -7,7 +7,7 @@ Scope: **v1 = Milestones 0–4 and 6 (Local + self-hosted Server). Milestone 5 (
 Each step: run the tests → failing test → code → full check green → tick the box. Each milestone ends with a fresh-eyes review step (`N.r`). One step per session if long; update the progress log.
 
 ## Milestone 0 — harness + spikes
-- [ ] 0.1 Cargo workspace (`hoard-core`, `hoard-local`; `hoard-worker` is added in v1.1), `check.sh` = `cargo fmt --check` + `cargo clippy --workspace --all-targets -D warnings` + `cargo test --workspace` + `cargo build -p hoard-core --target wasm32-unknown-unknown` (CF1) + "no `store::` in surfaces" grep + `cf-adapt(CFn)` markers ↔ `docs/portability.md` register cross-check. (verify: green on empty crates; a fake unregistered marker fails it)
+- [x] 0.1 Cargo workspace (`hoard-core`, `hoard-local`; `hoard-worker` is added in v1.1), `check.sh` = `cargo fmt --check` + `cargo clippy --workspace --all-targets -D warnings` + `cargo test --workspace` + `cargo build -p hoard-core --target wasm32-unknown-unknown` (CF1) + "no `store::` in surfaces" grep + `cf-adapt(CFn)` markers ↔ `docs/portability.md` register cross-check. (verify: green on empty crates; a fake unregistered marker fails it)
 - [ ] 0.1b Propose to the user a Stop hook in project `.claude/settings.json` that runs `check.sh`; add it only if they agree. (verify: a failing check blocks the agent's stop)
 - [ ] 0.2 Spike local: `rusqlite` bundled FTS5 + `sqlite-vec` + `tree-sitter` (Rust + TS grammars) on Windows. (verify: smoke test inserts a vector + FTS row, parses a file)
 - [ ] 0.3 (moved to v1.1 as 5.0)
