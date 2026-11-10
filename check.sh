@@ -19,12 +19,20 @@ cargo build -p hoard-core --target wasm32-unknown-unknown
 
 step "fitness: no store:: in surfaces"
 surfaces=crates/hoard-local/src/surfaces
-if [ -d "$surfaces" ] && grep -rn 'store::' "$surfaces"; then
+if [ ! -d "$surfaces" ]; then
+  echo "skip: no surfaces dir yet"
+elif grep -rnE '(\bstore::|crate::store\b|use crate::\{[^}]*\bstore\b)' "$surfaces"; then
   echo "FAIL: surfaces must not name store:: (use &Services)"
   exit 1
 fi
 
 step "fitness: cf-adapt markers <-> docs/portability.md register"
+malformed=$(grep -rn 'cf-adapt' crates | grep -vE 'cf-adapt\(CF[0-9]+\)' || true)
+if [ -n "$malformed" ]; then
+  echo "FAIL: malformed cf-adapt marker (want cf-adapt(CFn)):"
+  echo "$malformed"
+  exit 1
+fi
 code=$(grep -rhoE 'cf-adapt\(CF[0-9]+\)' crates | grep -oE 'CF[0-9]+' | sort -u || true)
 # Register rows: | CFn | where | what | how | status |
 active=$(awk -F'|' '$2 ~ /^ *CF[0-9]+ *$/ { gsub(/ /, "", $2); gsub(/ /, "", $(NF-1)); if ($(NF-1) == "active") print $2 }' docs/portability.md | sort -u)

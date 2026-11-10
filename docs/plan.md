@@ -12,7 +12,7 @@ Each step: run the tests → failing test → code → full check green → tick
 - [x] 0.2 Spike local: `rusqlite` bundled FTS5 + `sqlite-vec` + `tree-sitter` (Rust + TS grammars) on Windows. (verify: smoke test inserts a vector + FTS row, parses a file)
 - [ ] 0.3 (moved to v1.1 as 5.0)
 - [x] 0.4 Eval set `eval/queries.yaml`: 30+ queries over 3 real repos from `projects/` + 1 `*-kb` folder, expected paths; `hoard eval` prints Recall@5 / MRR. (verify: runs, scores 0 before search exists)
-- [ ] 0.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
+- [x] 0.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
 
 ## Milestone 1 — local keyword search end to end
 - [ ] 1.1 Config + sources: add/remove/list, ignore rules, secret filter in `hoard-core::secrets`. (verify: tests incl. `.env` and key lines skipped)
@@ -71,3 +71,4 @@ Each step: run the tests → failing test → code → full check green → tick
 - 2026-11-10: any-host support: `hoard serve --public` as self-hosted remote, `[remote]` config, capabilities instead of host checks, `docs/portability.md` with `cf-adapt` register (CF1–CF5), ADR 0006; sync moved into Milestone 4 so it exists before the Worker.
 - 2026-11-10: review with a second session (10 items): one indexer per machine via OS file lock; proposals for pushed sources are rows + `hoard pull` on every remote (CF3, CF4 retired); pull idempotent via commit trailer; STRICT/FK/CHECK schema, FTS triggers, no prev/next; ADR options + confirmation; UI CSP; per-milestone review; extra languages after v1; MCP Inspector checks.
 - 2026-11-10: scope: v1 = Local + self-hosted Server; Cloudflare Worker → v1.1 (Milestone 5, after 6). v1 keeps CF1/CF2 and the `cf-adapt` check; `check.sh` builds `hoard-core` (not the worker crate) for wasm until v1.1. claude.ai connector moved to 4.6 (applies to the Server).
+- 2026-11-10: Milestone 0 done (0.3 moved to v1.1). 0.r review: 6 findings, no high. Fixed: rust-toolchain.toml pin (1.99.1 + wasm target), stricter store:: grep, malformed cf-adapt markers fail, eval rejects empty expected / duplicate ids / unknown kind, path normalisation in scoring. Skipped: self-test for the check.sh register logic (verified by hand twice). Open: 0.1b Stop hook awaits user.

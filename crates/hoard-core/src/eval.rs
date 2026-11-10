@@ -14,7 +14,14 @@ pub struct EvalSet {
 pub struct EvalSource {
     pub name: String,
     pub root: String,
-    pub kind: String,
+    pub kind: SourceKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    Code,
+    Knowledge,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,10 +43,18 @@ pub struct Scores {
     pub missed: Vec<String>,
 }
 
-/// Parses an eval file; every query must name a declared source.
+/// Parses an eval file; query ids are unique, each names a declared source and expects
+/// at least one path.
 pub fn parse(text: &str) -> Result<EvalSet, String> {
     let set: EvalSet = serde_saphyr::from_str(text).map_err(|e| e.to_string())?;
+    let mut ids = std::collections::HashSet::new();
     for q in &set.queries {
+        if !ids.insert(q.id.as_str()) {
+            return Err(format!("query {}: duplicate id", q.id));
+        }
+        if q.expected.is_empty() {
+            return Err(format!("query {}: empty expected", q.id));
+        }
         if !set.sources.iter().any(|s| s.name == q.source) {
             return Err(format!("query {}: unknown source {}", q.id, q.source));
         }
@@ -47,13 +62,23 @@ pub fn parse(text: &str) -> Result<EvalSet, String> {
     Ok(set)
 }
 
+/// `\` -> `/` and no leading `./`, so Windows-style and relative results compare equal.
+fn norm(p: &str) -> String {
+    p.replace('\\', "/").trim_start_matches("./").to_string()
+}
+
 /// Scores `search` (ranked paths per query) over the top `k`: a hit is any expected path
 /// in the top k; MRR uses the rank of the first expected path within the top k.
 pub fn score(set: &EvalSet, k: usize, mut search: impl FnMut(&EvalQuery) -> Vec<String>) -> Scores {
     let (mut hits, mut rr, mut missed) = (0usize, 0f64, Vec::new());
     for q in &set.queries {
+        let expected: Vec<String> = q.expected.iter().map(|p| norm(p)).collect();
         let ranked = search(q);
-        match ranked.iter().take(k).position(|p| q.expected.contains(p)) {
+        match ranked
+            .iter()
+            .take(k)
+            .position(|p| expected.contains(&norm(p)))
+        {
             Some(i) => {
                 hits += 1;
                 rr += 1.0 / (i + 1) as f64;
@@ -121,5 +146,29 @@ queries:
         let err = parse(&FIXTURE.replace("source: s, query: alpha", "source: t, query: alpha"))
             .unwrap_err();
         assert!(err.contains("unknown source t"), "{err}");
+    }
+
+    #[test]
+    fn empty_expected_is_rejected() {
+        let err = parse(&FIXTURE.replace("expected: [a.rs]", "expected: []")).unwrap_err();
+        assert!(err.contains("query a: empty expected"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_id_is_rejected() {
+        let err = parse(&FIXTURE.replace("id: b", "id: a")).unwrap_err();
+        assert!(err.contains("query a: duplicate id"), "{err}");
+    }
+
+    #[test]
+    fn unknown_kind_is_rejected() {
+        assert!(parse(&FIXTURE.replace("kind: code", "kind: docs")).is_err());
+    }
+
+    #[test]
+    fn paths_are_normalised_before_comparing() {
+        let set = parse(&FIXTURE.replace("[a.rs]", "[src/a.ts]")).unwrap();
+        let s = score(&set, 5, |_| vec![".\\src\\a.ts".into()]);
+        assert_eq!(s.missed, ["b"]);
     }
 }
