@@ -103,6 +103,12 @@ impl Store {
             .map(drop)
     }
 
+    /// Names of every source in the index.
+    pub fn source_names(&self) -> Result<Vec<String>> {
+        let mut st = self.db.prepare("SELECT name FROM source")?;
+        st.query_map([], |r| r.get(0))?.collect()
+    }
+
     /// `path -> hash` of every indexed file in the source.
     pub fn file_hashes(&self, source: &str) -> Result<HashMap<String, String>> {
         let mut st = self.db.prepare(

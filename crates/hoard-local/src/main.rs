@@ -86,7 +86,7 @@ fn main() -> ExitCode {
         Command::Sources => Services::local().and_then(|svc| print_sources(&svc)),
         Command::Index { name } => Services::local()
             .and_then(|mut svc| svc.index(name.as_deref()))
-            .map(|reports| reports.iter().for_each(print_report)),
+            .and_then(|results| print_reports(&results)),
         Command::Search {
             query,
             json,
@@ -191,6 +191,24 @@ fn print_report(r: &IndexReport) {
     );
 }
 
+/// Prints every report and every error; `Err` if any source failed.
+fn print_reports(results: &[Result<IndexReport, String>]) -> Result<(), String> {
+    let mut failed = 0;
+    for r in results {
+        match r {
+            Ok(r) => print_report(r),
+            Err(e) => {
+                eprintln!("error: {e}");
+                failed += 1;
+            }
+        }
+    }
+    match failed {
+        0 => Ok(()),
+        n => Err(format!("{n} source(s) failed to index")),
+    }
+}
+
 fn print_hits(files: &[FileHits], json: bool) -> Result<(), String> {
     if json {
         println!(
@@ -243,9 +261,14 @@ fn run_eval(file: &Path) -> Result<(), String> {
         })
         .collect();
     let mut svc = Services::open(sources, &config::hoard_home().join("eval.db"))?;
-    let reports = svc.index(None)?;
-    reports.iter().for_each(print_report);
-    let index_secs: f64 = reports.iter().map(|r| r.elapsed.as_secs_f64()).sum();
+    let results = svc.index(None)?;
+    // Score what did index; report the failures at the end.
+    let indexed = print_reports(&results);
+    let index_secs: f64 = results
+        .iter()
+        .flatten()
+        .map(|r| r.elapsed.as_secs_f64())
+        .sum();
     let mut failed = None;
     let s = eval::score(&set, 5, |q| {
         let opts = SearchOpts {
@@ -270,5 +293,5 @@ fn run_eval(file: &Path) -> Result<(), String> {
     if !s.missed.is_empty() {
         println!("missed: {}", s.missed.join(", "));
     }
-    Ok(())
+    indexed
 }

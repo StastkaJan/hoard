@@ -2,14 +2,14 @@
 
 use std::path::{Component, Path};
 
-use hoard_core::secrets::{find_secret_line, is_secret_path};
+use hoard_core::secrets::{is_secret_path, redact};
 
 use crate::sources::MAX_BYTES;
 
 /// Text of `root/rel`, or its 1-based inclusive `start..=end` lines.
 /// Refuses absolute paths, anything that resolves (via `..` or symlinks) outside the
 /// canonical root, files `indexed` does not know (gitignored, `.git/`, never indexed),
-/// secret paths or content, binaries and files over 1 MB. `indexed` gets the canonical
+/// secret paths, binaries and files over 1 MB. Secret-like lines read as `[redacted]`, as indexed. `indexed` gets the canonical
 /// root-relative path in stored form (`/`-separated).
 pub fn read(
     root: &str,
@@ -56,11 +56,8 @@ pub fn read(
     if bytes[..bytes.len().min(8192)].contains(&0) {
         return refuse("binary file");
     }
-    // Same normalisation as the indexer, so line numbers match search hits.
-    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
-    if find_secret_line(&text).is_some() {
-        return refuse("contains a secret-like line");
-    }
+    // Same normalisation and redaction as the indexer, so line numbers match search hits.
+    let (text, _) = redact(&String::from_utf8_lossy(&bytes).replace("\r\n", "\n"));
     if start.is_none() && end.is_none() {
         return Ok(text);
     }
@@ -199,10 +196,17 @@ mod tests {
         refused(rd(&f.root, ".env", None, None), "secret file");
         std::fs::write(
             Path::new(&f.root).join("conf.txt"),
-            "x\naws_secret_access_key = AKIAABCDEFGHIJKLMNOP\n",
+            concat!("x\naws_access_key_id = AKIA", "IOSFODNN7EXAMPLE\ny\n"),
         )
         .unwrap();
-        refused(rd(&f.root, "conf.txt", None, None), "secret-like line");
+        assert_eq!(
+            rd(&f.root, "conf.txt", None, None).unwrap(),
+            "x\n[redacted]\ny\n"
+        );
+        assert_eq!(
+            rd(&f.root, "conf.txt", Some(2), Some(2)).unwrap(),
+            "[redacted]\n"
+        );
     }
 
     #[test]

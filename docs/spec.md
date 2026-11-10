@@ -112,7 +112,7 @@ push = false
 - When `read` gets a path outside registered sources (`..`, absolute, symlink escape), then it refuses.
 - When an agent calls `propose`, then nothing on the KB main branch changes and review shows the diff.
 - When a proposal is approved, then it lands on main, is indexed, and appears in `search`.
-- When a file is `.env*`, a key file, or a line matches a secret pattern, then it is never indexed and never pushed; the skip is logged.
+- `.env*`/key/credential files are never indexed or pushed; lines matching a secret pattern are replaced with `[redacted]` before indexing, so the value never reaches the index, a remote, or `read`; each skip/redaction is logged by path (and line).
 - When `hoard push` runs, then only changed files of `push: true` sources are sent, and files deleted locally are deleted on the remote.
 - When a remote (Server or Worker) gets a request without a valid token, then it returns 401 and reads nothing.
 - When `hoard serve --public` starts without `public_host` and both tokens, then it refuses to start.

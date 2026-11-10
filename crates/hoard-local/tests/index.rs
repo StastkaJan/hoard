@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use hoard_core::model::{Source, SourceKind};
+use hoard_core::ports::Backend;
 use hoard_local::compose::{IndexReport, SearchOpts, Services};
 
 fn services(root: &Path, db: &Path) -> Services {
@@ -19,8 +20,73 @@ fn services(root: &Path, db: &Path) -> Services {
 }
 
 fn run(svc: &mut Services) -> (usize, usize, usize) {
-    let r: IndexReport = svc.index(Some("s")).unwrap().remove(0);
+    let r: IndexReport = svc.index(Some("s")).unwrap().remove(0).unwrap();
     (r.scanned, r.changed, r.deleted)
+}
+
+#[test]
+fn secret_line_is_redacted_in_index_and_read() {
+    let (src, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // Split so this test file does not itself look like it holds a key.
+    let value = concat!("AKIA", "IOSFODNN7EXAMPLE");
+    fs::write(
+        src.path().join("deploy.txt"),
+        format!("frobnicate the deploy\naws_access_key_id = {value}\nzanzibar region\n"),
+    )
+    .unwrap();
+    let db = home.path().join("hoard.db");
+    let mut svc = services(src.path(), &db);
+    assert_eq!(run(&mut svc), (1, 1, 0));
+
+    for word in ["frobnicate", "zanzibar"] {
+        let hits = svc.search(word, &SearchOpts::default(), 10).unwrap();
+        assert_eq!(hits[0].path, "deploy.txt", "{word}");
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let (leaks, redacted): (i64, i64) = conn
+        .query_row(
+            "SELECT sum(instr(content, ?1) > 0), sum(instr(content, '[redacted]') > 0) FROM chunk",
+            [value],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((leaks, redacted), (0, 1));
+    assert!(
+        svc.search(value, &SearchOpts::default(), 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    let text = pollster::block_on(Backend::read(&svc, "s", "deploy.txt", None, None)).unwrap();
+    assert_eq!(text, "frobnicate the deploy\n[redacted]\nzanzibar region\n");
+}
+
+#[test]
+fn sources_gone_from_config_are_pruned() {
+    let (a, b, home) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    fs::write(a.path().join("a.txt"), "alpha\n").unwrap();
+    fs::write(b.path().join("b.txt"), "beta\n").unwrap();
+    let db = home.path().join("hoard.db");
+    let src = |name: &str, root: &Path| Source {
+        name: name.into(),
+        root: root.to_str().unwrap().into(),
+        kind: SourceKind::Code,
+        writable: false,
+        auto_approve: false,
+        push: false,
+    };
+    let mut svc = Services::open(vec![src("a", a.path()), src("b", b.path())], &db).unwrap();
+    assert!(svc.index(None).unwrap().iter().all(Result::is_ok));
+    assert_eq!(svc.counts("b").unwrap(), Some((1, 1)));
+
+    let mut svc = Services::open(vec![src("a", a.path())], &db).unwrap();
+    svc.index(Some("a")).unwrap();
+    assert_eq!(svc.counts("b").unwrap(), None);
+    assert_eq!(svc.counts("a").unwrap(), Some((1, 1)));
 }
 
 #[test]

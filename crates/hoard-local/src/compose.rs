@@ -8,6 +8,7 @@ use hoard_core::model::{File, Source, SourceKind};
 use hoard_core::ports::{Backend, Caps, SearchParams, SourceInfo};
 use hoard_core::query;
 use hoard_core::rank::{self, Candidate, DEFAULT_TOKEN_BUDGET, FileHits, List};
+use hoard_core::secrets::redact;
 
 use crate::store::{Filter, KeywordHit, Store};
 use crate::{config, guard, ingest, sources};
@@ -76,8 +77,13 @@ impl Services {
         db(self.store.remove_source(source))
     }
 
-    /// Incrementally indexes one source, or all when `name` is `None`.
-    pub fn index(&mut self, name: Option<&str>) -> Result<Vec<IndexReport>, String> {
+    /// Incrementally indexes one source, or all when `name` is `None`; one result per source,
+    /// so a failing source does not stop the others. First drops indexed sources that are no
+    /// longer configured (e.g. removed from config.toml by hand).
+    pub fn index(
+        &mut self,
+        name: Option<&str>,
+    ) -> Result<Vec<Result<IndexReport, String>>, String> {
         let picked: Vec<Source> = match name {
             None => self.sources.clone(),
             Some(n) => vec![
@@ -88,7 +94,13 @@ impl Services {
                     .ok_or_else(|| format!("no source named {n}"))?,
             ],
         };
-        picked.iter().map(|s| self.index_source(s)).collect()
+        for stale in db(self.store.source_names())? {
+            if !self.sources.iter().any(|s| s.name == stale) {
+                db(self.store.remove_source(&stale))?;
+                eprintln!("prune: {stale} (not in config)");
+            }
+        }
+        Ok(picked.iter().map(|s| self.index_source(s)).collect())
     }
 
     fn index_source(&mut self, src: &Source) -> Result<IndexReport, String> {
@@ -107,10 +119,14 @@ impl Services {
                 skipped += 1;
                 continue;
             };
-            let text = normalize(&bytes);
+            // Redacted before hashing, so what is checked is exactly what is stored.
+            let (text, redacted) = redact(&normalize(&bytes));
             let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
             if known.remove(path).as_ref() == Some(&hash) {
                 continue;
+            }
+            for line in redacted {
+                eprintln!("redact (secret): {path}:{line}");
             }
             let file = File {
                 source: src.name.clone(),

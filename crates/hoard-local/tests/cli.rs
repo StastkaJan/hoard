@@ -144,3 +144,65 @@ fn index_search_sources_and_remove_cascade() {
     let o = hoard(home.path(), &["search", "frobnicate_widget"]);
     assert_eq!(stdout(&o), "no results\n");
 }
+
+#[test]
+fn missing_root_fails_alone_and_keeps_its_index() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    for name in ["a", "b"] {
+        let dir = src.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("x.txt"), format!("{name} words\n")).unwrap();
+        assert!(
+            hoard(home.path(), &["add", dir.to_str().unwrap()])
+                .status
+                .success()
+        );
+    }
+    assert!(hoard(home.path(), &["index"]).status.success());
+
+    std::fs::remove_dir_all(src.path().join("a")).unwrap();
+    std::fs::write(src.path().join("b/y.txt"), "more\n").unwrap();
+    let o = hoard(home.path(), &["index"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains("a: ") && stderr(&o).contains("not a directory"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(stderr(&o).contains("1 source(s) failed"), "{}", stderr(&o));
+    assert!(
+        stdout(&o).contains("b: scanned 2, changed 1"),
+        "{}",
+        stdout(&o)
+    );
+
+    let list = stdout(&hoard(home.path(), &["sources"]));
+    let files = |name: &str| {
+        let row = list.lines().find(|l| l.starts_with(name)).unwrap();
+        row.split_whitespace().nth(3).unwrap().to_string()
+    };
+    assert_eq!(
+        (files("a "), files("b ")),
+        ("1".into(), "2".into()),
+        "{list}"
+    );
+}
+
+/// Hoard's own sources must not trip its secret filter (test literals are split with concat!).
+#[test]
+fn own_crates_dir_is_neither_skipped_nor_redacted() {
+    let home = tempfile::tempdir().unwrap();
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    assert!(
+        hoard(home.path(), &["add", crates.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let o = hoard(home.path(), &["index"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("(secret)"), "{}", stderr(&o));
+    assert!(stdout(&o).contains("skipped 0"), "{}", stdout(&o));
+}

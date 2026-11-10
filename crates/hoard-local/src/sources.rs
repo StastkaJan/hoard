@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use hoard_core::secrets::{find_secret_line, is_secret_path};
+use hoard_core::secrets::is_secret_path;
 use ignore::WalkBuilder;
 
 const DEFAULT_IGNORES: &[&str] = &[
@@ -18,7 +18,8 @@ pub(crate) const MAX_BYTES: u64 = 1024 * 1024;
 
 /// Indexable files under `root`, as sorted `/`-separated paths relative to it.
 /// Honours `.gitignore`, `.ignore` and git excludes (repo or not), skips default-ignored dirs,
-/// files over 1 MB, binaries (NUL in the first 8 KB) and secrets.
+/// files over 1 MB, binaries (NUL in the first 8 KB) and secret paths. Secret lines are
+/// redacted by the indexer, on the text it indexes.
 pub fn walk(root: &Path) -> Vec<String> {
     let walker = WalkBuilder::new(root)
         .hidden(false)
@@ -55,10 +56,6 @@ pub fn walk(root: &Path) -> Vec<String> {
             continue;
         };
         if bytes[..bytes.len().min(8192)].contains(&0) {
-            continue;
-        }
-        if find_secret_line(&String::from_utf8_lossy(&bytes)).is_some() {
-            eprintln!("skip (secret): {rel}");
             continue;
         }
         files.push(rel);
