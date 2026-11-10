@@ -1,6 +1,6 @@
 # ADR 0004: Cloudflare Worker — index locally, serve remotely
 
-Date: 2026-11-10 · Status: accepted
+Date: 2026-11-10 · Status: accepted · Worker deferred to v1.1 (2026-11-10); v1 ships Local + self-hosted Server
 
 ## Context
 Agents that are not on this machine (claude.ai, phone, other laptops) should reach the same knowledge. A Worker cannot read the local disk or run git, and parsing many languages in wasm would bloat it and slow every cold start.

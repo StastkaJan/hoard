@@ -23,4 +23,4 @@ Hoard should run on any server, not only on Cloudflare. Workers impose limits (w
 - − The Server adapter needs its own hardening (public bind, Host check, two tokens, TLS via a reverse proxy).
 
 ## Confirmation
-`check.sh` marker ↔ register cross-check; plan step 6.2 removal drill (delete `hoard-worker`, check green).
+`check.sh` marker ↔ register cross-check; v1.1 plan step 5.8 removal drill (delete `hoard-worker`, check green).

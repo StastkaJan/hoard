@@ -23,4 +23,4 @@ Hoard stores files, chunks, symbols, refs, notes and proposals, and needs real h
 - − D1 size/row limits cap Worker file content; R2 is the fallback (spec open question 4).
 
 ## Confirmation
-Per-file replace test (reindex twice → no duplicates, no orphans with FKs on); hybrid beats BM25-only and vector-only in the eval; spike 0.3 runs the same FTS query on D1.
+Per-file replace test (reindex twice → no duplicates, no orphans with FKs on); hybrid beats BM25-only and vector-only in the eval; v1.1 spike 5.0 runs the same FTS query on D1.

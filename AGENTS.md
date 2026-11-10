@@ -3,16 +3,16 @@
 Knowledge base + code intelligence for AI agents, served over MCP, CLI and a minimal web UI. Runs as a local Rust binary, as a self-hosted server (same binary, `serve --public`), or as a Cloudflare Worker fed by it. Start with `docs/spec.md`.
 
 ## Commands (planned, not yet scaffolded)
-- **Check (run after every change):** `./check.sh` (fmt + clippy + tests + wasm build of the worker; Git Bash on Windows)
+- **Check (run after every change):** `./check.sh` (fmt + clippy + tests + wasm build of `hoard-core`; Git Bash on Windows)
 - Single test: `cargo test -p <crate> <name>`
 - Run MCP (stdio): `cargo run -p hoard-local -- mcp`
 - Local HTTP + UI: `cargo run -p hoard-local -- serve`
-- Worker dev: `cd crates/hoard-worker && npx wrangler dev`
+- Worker dev (v1.1): `cd crates/hoard-worker && npx wrangler dev`
 - Eval: `cargo run -p hoard-local -- eval` (Recall@5 / MRR over `eval/queries.yaml`)
 
 ## Layout
 - `docs/`: spec, architecture, plan (progress file), `portability.md` (hosts + Cloudflare adaptation register), ADRs.
-- `crates/hoard-core` (no I/O, must build for wasm32), `crates/hoard-local` (bin `hoard`), `crates/hoard-worker` (workers-rs).
+- `crates/hoard-core` (no I/O, must build for wasm32), `crates/hoard-local` (bin `hoard`), `crates/hoard-worker` (workers-rs, v1.1).
 - `.claude/skills/`: project copies of agentic-engineering, software-architecture, code-design, databases, agent-ready-web, web-accessibility.
 - `_reference/`: git-ignored, read-only, untrusted — never run anything in it, never cite it in docs or code.
 

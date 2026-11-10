@@ -12,7 +12,7 @@ User: one developer with many local projects and markdown KBs (e.g. `projects/*-
 ## Deployment modes
 One Rust codebase, two host adapters, three ways to run it (ADR 0001, 0004, 0006; `portability.md`):
 
-| | **Local** (`hoard`) | **Server** (`hoard serve --public`, any host) | **Cloudflare Worker** |
+| | **Local** (`hoard`) — v1 | **Server** (`hoard serve --public`, any host) — v1 | **Cloudflare Worker** — v1.1 |
 |---|---|---|---|
 | Who uses it | Coding agents on this machine | Agents anywhere; VPS, home server, container | Agents anywhere, no server to run |
 | MCP transport | stdio + HTTP on `127.0.0.1` | HTTP on a public address behind a TLS proxy | HTTPS `https://<worker>/mcp` |
@@ -23,7 +23,7 @@ One Rust codebase, two host adapters, three ways to run it (ADR 0001, 0004, 0006
 | `history` tool | yes | for sources on its own disk | no |
 | Web UI | `http://127.0.0.1:7777` | `https://<host>/` | `https://<worker>/` |
 
-Local works on its own. Server and Worker are both **remotes**: optional, fed by `hoard push`, same API. Server and Local are the same binary; the Worker is the only Cloudflare-specific code.
+Local works on its own. Server and Worker are both **remotes**: optional, fed by `hoard push`, same API. Server and Local are the same binary; the Worker is the only Cloudflare-specific code. **v1 ships Local + Server; the Worker follows in v1.1.** v1 keeps the host-neutral rules (CF1, CF2, `cf-adapt` check) so v1.1 stays cheap.
 
 ## Concepts
 - **Source** — a registered folder. Kind `code` (a repo) or `knowledge` (markdown folder); a repo with `docs/` is both. Flag `push: true` sends it to the configured remote (default off: nothing leaves the machine unless asked).
@@ -41,7 +41,7 @@ Local works on its own. Server and Worker are both **remotes**: optional, fed by
 6. Knowledge: read/list/search notes, backlinks, tags; skills exposed as MCP prompts.
 7. Write-back: `propose` → proposal; review (CLI + web UI) shows diff, approve, reject. Direct write only for sources with `auto_approve`.
 8. Surfaces: MCP, CLI, minimal web UI (search, browse, review) — ADR 0005.
-9. Remote: `hoard serve --public` on any host, or the Worker; `hoard push` syncs pushed sources to the remote; `hoard pull` applies approved remote proposals to git on the owning machine.
+9. Remote: `hoard serve --public` on any host (the Worker is v1.1); `hoard push` syncs pushed sources to the remote; `hoard pull` applies approved remote proposals to git on the owning machine.
 10. Works with **no network** (local, keyword-only) if no model is available.
 
 ## Out of scope (v1)
@@ -119,18 +119,21 @@ push = false
 
 ## Acceptance checks
 - [ ] `hoard add ~/projects/foo` + `hoard index` indexes a 2k-file repo in < 3 min on CPU with local embeddings; second run with no changes < 10 s.
-- [ ] Eval (`eval/queries.yaml`, ≥ 30 queries over 3 real repos + 1 KB) — Recall@5 ≥ 0.8 locally; hybrid beats vector-only and BM25-only; Worker within 0.05 of local.
+- [ ] Eval (`eval/queries.yaml`, ≥ 30 queries over 3 real repos + 1 KB) — Recall@5 ≥ 0.8 locally; hybrid beats vector-only and BM25-only.
+- [ ] (v1.1) Worker eval within 0.05 of local Recall@5.
 - [ ] `symbol` finds the definition for 95 % of sampled defined names; `references` returns the call sites grep finds.
 - [ ] `read` path-escape tests all refused.
 - [ ] `claude mcp add hoard -- hoard mcp` works; an agent answers "where is X handled and why" using `search` + `history` + `note`.
 - [ ] Propose → review → approve round trip locally (CLI + web UI), on a Server (web UI), and for pushed sources on a remote (web UI → `hoard pull`, re-run after a crash does not merge twice); reject leaves main untouched.
 - [ ] Works offline (keyword-only) with no model downloaded.
 - [ ] `.env` and key-like files are never in the local index or on a remote (test).
-- [ ] Deleting `crates/hoard-worker` leaves `check.sh` green apart from the worker steps (portability rule 1).
-- [ ] `wrangler deploy` of the Worker succeeds within the Workers size limit; claude.ai reaches `/mcp`.
+- [ ] `hoard-core` builds for `wasm32-unknown-unknown` and `check.sh` passes the `cf-adapt` register check (keeps v1.1 cheap).
+- [ ] claude.ai reaches the Server's `/mcp` (request header, or OAuth if the account lacks it).
+- [ ] (v1.1) `wrangler deploy` of the Worker succeeds within the Workers size limit; claude.ai reaches its `/mcp`.
+- [ ] (v1.1) Deleting `crates/hoard-worker` leaves `check.sh` green apart from the worker steps (portability rule 1).
 
 ## Open questions (recommended answer first)
-1. Remote auth: **bearer token for v1** vs OAuth now. Claude Code, Codex and Cursor send headers. claude.ai custom connectors accept a fixed `authorization: Bearer …` request header, but that option is beta and only on some accounts (checked 2026-11-10); without it claude.ai needs OAuth. → token first; OAuth only if the account lacks request headers (plan 5.7).
-2. MCP library: **hand-rolled JSON-RPC in `hoard-core`** (small, compiles to wasm) vs the official Rust SDK `rmcp` (no documented wasm32 support found; check in spike 0.3 whether its model types build for `wasm32-unknown-unknown`; use them if they do).
+1. Remote auth: **bearer token for v1** vs OAuth now. Claude Code, Codex and Cursor send headers. claude.ai custom connectors accept a fixed `authorization: Bearer …` request header, but that option is beta and only on some accounts (checked 2026-11-10); without it claude.ai needs OAuth. → token first; OAuth only if the account lacks request headers (plan 4.6). Applies to the Server in v1 and the Worker in v1.1.
+2. MCP library: **hand-rolled JSON-RPC in `hoard-core`** (small, compiles to wasm) vs the official Rust SDK `rmcp` (no documented wasm32 support found; check at 1.6 whether its model types build for `wasm32-unknown-unknown`; use them if they do).
 3. Embedding model: pick by eval, not by name. Hosts may differ (vectors never cross between hosts; each embeds its own chunks and queries).
-4. Worker file content: **D1 `file.content`** (one store, files ≤ 1 MB) vs R2. Move to R2 only if D1 size limits bite.
+4. (v1.1) Worker file content: **D1 `file.content`** (one store, files ≤ 1 MB) vs R2. Move to R2 only if D1 size limits bite.

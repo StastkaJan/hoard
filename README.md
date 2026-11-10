@@ -9,7 +9,7 @@ Status: **design** — docs only, no code yet.
 - **Know**: notes, decisions, how-tos, gotchas, skills (as MCP prompts).
 - **Learn**: agents propose notes and fixes; you approve; git keeps the history.
 
-Works with any MCP client (Claude Code, Codex, Cursor, Cline, claude.ai). Single Rust binary, one SQLite file, works offline. To reach it from other machines, run the same binary on any server (`hoard serve --public`) or deploy the optional Cloudflare Worker.
+Works with any MCP client (Claude Code, Codex, Cursor, Cline, claude.ai). Single Rust binary, one SQLite file, works offline. To reach it from other machines, run the same binary on any server (`hoard serve --public`) or (from v1.1) deploy the optional Cloudflare Worker.
 
 ## Docs
 - [Spec v1](docs/spec.md) · [Architecture](docs/architecture.md) · [Plan](docs/plan.md)
@@ -25,7 +25,7 @@ claude mcp add -s user hoard -- hoard mcp
 
 # optional remote, either:
 hoard serve --public            # on any server, behind a TLS proxy
-cd crates/hoard-worker && npx wrangler deploy   # or on Cloudflare
+cd crates/hoard-worker && npx wrangler deploy   # or on Cloudflare (v1.1)
 
 hoard add ~/projects/my-notes --kind knowledge --push
 hoard push                      # to [remote].url

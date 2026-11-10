@@ -1,6 +1,6 @@
 # Architecture
 
-Rust workspace, modular monolith per host. One wasm-safe core holds everything hosts share (ranking, MCP, web UI, sync handlers); two thin host adapters add I/O: `hoard-local` (any OS, any server) and `hoard-worker` (Cloudflare). Cloudflare-driven choices outside `hoard-worker` are marked `cf-adapt(CFn)` and listed in `portability.md`. See ADR 0001 (Rust), 0002 (storage), 0003 (proposals), 0004 (Cloudflare), 0005 (web UI), 0006 (host-neutral core).
+Rust workspace, modular monolith per host. One wasm-safe core holds everything hosts share (ranking, MCP, web UI, sync handlers); two thin host adapters add I/O: `hoard-local` (any OS, any server; v1) and `hoard-worker` (Cloudflare; v1.1). Cloudflare-driven choices outside `hoard-worker` are marked `cf-adapt(CFn)` and listed in `portability.md`. See ADR 0001 (Rust), 0002 (storage), 0003 (proposals), 0004 (Cloudflare), 0005 (web UI), 0006 (host-neutral core).
 
 ## Context (C4 level 1)
 ```
@@ -63,7 +63,7 @@ eval/                    queries.yaml + runner (`hoard eval`)
 **Why the core is I/O-free:** it must compile to `wasm32-unknown-unknown`, and it keeps ranking identical on every host so one eval covers all. tree-sitter, git, file walking and SQLite stay native-only in `hoard-local`; the Worker never parses code.
 
 ## Data model
-Same logical tables in SQLite and D1. All tables `STRICT`, `PRAGMA foreign_keys = ON` (spike 0.3 checks that D1 accepts both). Deleting a source or file cascades, so per-file replace and `hoard remove` cannot leave orphans.
+Same logical tables in SQLite and D1. All tables `STRICT`, `PRAGMA foreign_keys = ON` (v1.1 spike 5.0 checks that D1 accepts both). Deleting a source or file cascades, so per-file replace and `hoard remove` cannot leave orphans.
 ```sql
 source(id INTEGER PK, name TEXT UNIQUE, root, kind CHECK (kind IN ('code','knowledge','both')),
        writable, auto_approve, push, created_at)

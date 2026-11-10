@@ -6,7 +6,7 @@ Hoard must run on any host. Cloudflare Workers is one host with unusual limits (
 | Host | Crate | Storage | Git | Notes |
 |---|---|---|---|---|
 | Local / any server | `hoard-local` (bin `hoard`) | SQLite file | yes | `hoard serve` on loopback, or `hoard serve --public` on a VPS, home server or container |
-| Cloudflare Worker | `hoard-worker` | D1 + Vectorize | no | optional; fed by `hoard push` |
+| Cloudflare Worker (v1.1) | `hoard-worker` | D1 + Vectorize | no | optional; fed by `hoard push` |
 
 Both are thin adapters over `hoard-core`. Anything a host can or cannot do is reported as **capabilities** (`Caps { git, fs, … }`), never by checking "am I on Cloudflare". Example: `history` is listed when `caps.git` is true and the source has a repo.
 
@@ -28,7 +28,7 @@ Both are thin adapters over `hoard-core`. Anything a host can or cannot do is re
 ## Register: adaptations outside `hoard-worker`
 | Id | Where | What and why | How to remove | Status |
 |---|---|---|---|---|
-| CF1 | `hoard-core` (whole crate), `check.sh` wasm build step | Core has no I/O and builds for `wasm32-unknown-unknown` so the Worker can reuse it. | Drop the wasm build step from `check.sh`. Optional: keep the no-I/O rule anyway; it keeps ranking testable. | active |
+| CF1 | `hoard-core` (whole crate), `check.sh` wasm build of `hoard-core` | Core has no I/O and builds for `wasm32-unknown-unknown` so the Worker can reuse it. | Drop the wasm build step from `check.sh`. Optional: keep the no-I/O rule anyway; it keeps ranking testable. | active |
 | CF2 | `hoard-core::ports` traits; `hoard-local` runtime setup | Async traits carry no `Send` bound (Workers futures are `!Send`); a current-thread `LocalSet` fallback if axum needs it. | Add `+ Send` to the trait futures; use the multi-thread runtime; delete the `LocalSet` fallback. | active |
 | CF5 | `hoard-local::remote` push client (`batch_files` default 50) | Small sync batches because of D1 per-request query limits and Workers Free CPU. | Raise the default or make the batch size a server-announced value. | active |
 
