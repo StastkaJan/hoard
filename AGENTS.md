@@ -1,6 +1,6 @@
 # Hoard
 
-Knowledge base + code intelligence for AI agents, served over MCP, CLI and a minimal web UI. Runs as a local Rust binary, as a self-hosted server (same binary, `serve --public`), or as a Cloudflare Worker fed by it. Start with `docs/spec.md`.
+Knowledge base + code intelligence for AI agents, served over MCP, CLI and a minimal web UI. Runs as a local Rust binary, as a self-hosted server (same binary, `serve --public`), or (v1.1) as a Cloudflare Worker fed by it. Start with `docs/spec.md`.
 
 ## Commands (planned, not yet scaffolded)
 - **Check (run after every change):** `./check.sh` (fmt + clippy + tests + wasm build of `hoard-core`; Git Bash on Windows)
