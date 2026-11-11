@@ -102,6 +102,21 @@ Vectorize ids: first 32 hex chars of `blake3(source/path#ord)` (ids are length-l
 - **Propose (pushed source, any remote)** — a pushed source belongs to the machine that pushed it, so no remote (Server or Worker) commits to git for it. Guard path against the source's known files/KB prefix → `proposal` row with full content + `base_hash`. Review in the web UI marks `approved|rejected`.
 - **Pull** — `GET /sync/proposals?status=approved` → for each: if main already has a commit with trailer `Hoard-Proposal: <id>`, skip to the ack; else local proposal branch + commit + merge carrying that trailer (same code as local approve; if `base_hash` ≠ current file hash, keep the branch and mark `conflict`) → `POST /sync/proposals/<id>/applied` (idempotent) → reindex → push. A crash between merge and ack cannot replay the merge.
 
+## Document sources — classic RAG over company documents (issue #1)
+Company documents (PDF, Word, HTML, plain text) become a third source kind, `documents`, indexed and searched like everything else. Hoard still does **retrieval only**: it returns cited chunks; the agent's own model writes the answer (spec: no answer generation).
+- **Readers** (`hoard-local/src/ingest/read/`, native only): one function per format → plain text with structure markers. PDF: text layer per page (form feed between pages); DOCX: paragraphs + headings from `word/document.xml`; HTML: visible text, headings kept; `.txt`/`.md` as today. Scanned PDFs with no text layer are skipped and logged (OCR out of scope).
+- **Chunking**: by heading, else by paragraph, ~300–500 tokens, no overlap; each chunk keeps its page (PDF) or heading path as `symbol`, so hits cite `report.pdf p. 12` or `handbook.docx › Leave › Sick days`.
+- **Same pipeline after extraction**: secret redaction on the extracted text, content hash on the file bytes (re-extract only on change), FTS + vectors, RRF. `read` returns the extracted text, never the binary.
+- **Limits**: documents get their own size cap (default 50 MB file, 2 MB extracted text) instead of the 1 MB code cap; bigger files are skipped and logged.
+- **Eval**: add ≥ 10 queries over a real document folder before tuning anything, so document retrieval has its own Recall@5.
+
+## CI — PR checks for agent-made changes (issue #2)
+Agents work on branches and open pull requests; a PR is mergeable only when CI is green, so adding or changing agent-facing behaviour (tools, prompts, skills) is safe to do in small PRs.
+- **Workflow** `.github/workflows/check.yml` on `pull_request` and push to `main`: matrix `ubuntu-latest` + `windows-latest`, toolchain from `rust-toolchain.toml`, cargo cache, run `./check.sh` (fmt, clippy, tests, wasm build, fitness checks). This is also the first Linux run of `check.sh`.
+- **Branch protection** on `main`: require the check, no direct pushes (a GitHub setting the owner turns on; documented, not automated).
+- **Eval in CI**: the real eval repos are private local folders, so CI cannot run them. CI runs a small public fixture eval (`eval/fixtures/`, a few files + queries) as a regression gate; the full eval stays local and its delta stays required in the commit message (AGENTS rule).
+- **Secrets**: the workflow needs none and gets read-only `contents` permission.
+
 ## Host traps
 Cloudflare items below are contained in `hoard-worker` unless tagged with a CF id (see `portability.md`).
 - (CF2) Workers futures are `!Send`: `core::ports` traits carry no `Send` bound. Local code relies on its concrete types being `Send`; if axum rejects a handler, run MCP/HTTP on a current-thread runtime with a `LocalSet`.

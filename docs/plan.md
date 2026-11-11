@@ -14,6 +14,8 @@ Each step: run the tests → failing test → code → full check green → tick
 - [x] 0.4 Eval set `eval/queries.yaml`: 30+ queries over 3 real repos from `projects/` + 1 `*-kb` folder, expected paths; `hoard eval` prints Recall@5 / MRR. (verify: runs, scores 0 before search exists)
 - [x] 0.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
 
+- [ ] 0.5 CI on PRs (issue #2, architecture "CI"): `.github/workflows/check.yml` (ubuntu + windows, `./check.sh`), fixture eval gate, read-only permissions; owner enables branch protection. (verify: a PR shows both jobs green; a PR with a fmt error fails)
+
 ## Milestone 1 — local keyword search end to end
 - [x] 1.1 Config + sources: add/remove/list, ignore rules, secret filter in `hoard-core::secrets`. (verify: tests incl. `.env` and key lines skipped)
 - [x] 1.2 Local store: schema + migrations, per-file replace transaction. (verify: reindex same file twice → no duplicates)
@@ -36,6 +38,7 @@ Each step: run the tests → failing test → code → full check green → tick
 - [ ] 3.2 `history` (git log/blame). (verify: fixture repo test)
 - [ ] 3.3 KB repo init + `propose` → branch/worktree commit; `hoard review` list/diff/approve/reject. (verify: round trip; reject leaves main untouched)
 - [ ] 3.4 Optional reranker. (verify: eval delta recorded; keep only if it helps)
+- [ ] 3.5 Document sources (issue #1, architecture "Document sources"): `documents` kind, PDF/DOCX/HTML readers, heading/paragraph chunks with page or heading citations, document size caps, ≥ 10 document eval queries. (verify: document eval Recall@5 recorded; scanned PDF skipped and logged; secret in a DOCX redacted)
 - [ ] 3.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
 
 ## Milestone 4 — HTTP, web UI, self-hosted server
@@ -75,3 +78,4 @@ Each step: run the tests → failing test → code → full check green → tick
 - 2026-11-10: 1.1–1.5 done. Keyword-only eval baseline: Recall@5 0.86, MRR 0.70 (35 queries; misses are 5 natural-language queries). Eval index (4 sources, ~2.5k files): 8 s release / 38 s debug first run, 0.45 s incremental.
 - 2026-11-10: 1.6 code done (box open until the manual `claude mcp add hoard -- hoard mcp` run). Hand-rolled MCP in `hoard-core::mcp` (handshake revisions 2025-11-25..2024-11-05; stateless 2026-07-28 not yet), `ports::Backend` (CF2 active), `hoard mcp` stdio, `read` guard. Inspector CLI 2.13.0 lists tools and calls search/read/sources. Eval unchanged: Recall@5 0.86, MRR 0.70.
 - 2026-11-10: Milestone 1 done. 1.r review: 13 findings (1 high: secret patterns). Fixed: secret coverage + line redaction, missing-root isolation, config pruning (guarded), query/read caps, Type::method lookup, tests down-ranked not filtered, porter stemming. Skipped: hardlink escape detection (low). Eval: Recall@5 0.86, MRR 0.70 → 0.75 (stemming). Open: `claude mcp add` manual run (user), 0.1b Stop hook (user).
+- 2026-11-11: GitHub issues #1 (classic RAG over company documents → 3.5) and #2 (PR testing → 0.5) added to architecture and plan.
