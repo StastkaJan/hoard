@@ -29,7 +29,7 @@ Local works on its own. Server and Worker are both **remotes**: optional, fed by
 - **Source** — a registered folder. Kind `code` (a repo) or `knowledge` (markdown folder); a repo with `docs/` is both. Flag `push: true` sends it to the configured remote (default off: nothing leaves the machine unless asked).
 - **Chunk** — indexed unit. Code: tree-sitter definition (function/class/method) or line-window fallback, plus one file-header chunk (imports, top comments). Markdown: heading section. Carries path, line range, symbol, language, `ord` (neighbours are `ord ± 1`), `is_test`.
 - **Symbol** — definition (name, kind, file, range, signature, parent) and references (file, line) from tree-sitter tag queries.
-- **Note** — markdown with frontmatter (`title`, `tags`, `type: note|decision|howto|gotcha|skill`, `sources`, `links`). Lives in the KB repo (git, default `~/.hoard/kb`) or a registered knowledge folder.
+- **Note** — markdown with frontmatter (`title`, `tags`, `type: note|decision|howto|gotcha|skill|tone`, `sources`, `links`). Lives in the KB repo (git, default `~/.hoard/kb`) or a registered knowledge folder.
 - **Proposal** — an agent-written note or note edit, held aside until a human approves or rejects it: a git branch on the host that owns the source, or a row on a remote for pushed sources (replayed into git by `hoard pull`).
 
 ## In scope (v1)
@@ -64,7 +64,7 @@ Local works on its own. Server and Worker are both **remotes**: optional, fed by
 | `propose` | Create or edit a note → proposal. Params: `path`, `content` or `patch`, `reason`. |
 | `sources` | Sources, index status, last indexed/pushed, counts. |
 
-MCP **prompts**: every note with `type: skill`. MCP **resources**: `hoard://<source>/<path>`.
+MCP **prompts**: every note with `type: skill`, and every `type: tone` note as `tone/<name>` (architecture "Tone guides"). MCP **resources**: `hoard://<source>/<path>`.
 Each tool description says when to use it and gives one example query. Tools are listed from host **capabilities** (`git`, `fs`), never from "which host is this" — no tool that always errors.
 
 ## CLI

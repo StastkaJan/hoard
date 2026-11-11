@@ -110,12 +110,12 @@ Company documents (PDF, Word, HTML, plain text) become a third source kind, `doc
 - **Limits**: documents get their own size cap (default 50 MB file, 2 MB extracted text) instead of the 1 MB code cap; bigger files are skipped and logged.
 - **Eval**: add ≥ 10 queries over a real document folder before tuning anything, so document retrieval has its own Recall@5.
 
-## CI — PR checks for agent-made changes (issue #2)
-Agents work on branches and open pull requests; a PR is mergeable only when CI is green, so adding or changing agent-facing behaviour (tools, prompts, skills) is safe to do in small PRs.
-- **Workflow** `.github/workflows/check.yml` on `pull_request` and push to `main`: matrix `ubuntu-latest` + `windows-latest`, toolchain from `rust-toolchain.toml`, cargo cache, run `./check.sh` (fmt, clippy, tests, wasm build, fitness checks). This is also the first Linux run of `check.sh`.
-- **Branch protection** on `main`: require the check, no direct pushes (a GitHub setting the owner turns on; documented, not automated).
-- **Eval in CI**: the real eval repos are private local folders, so CI cannot run them. CI runs a small public fixture eval (`eval/fixtures/`, a few files + queries) as a regression gate; the full eval stays local and its delta stays required in the commit message (AGENTS rule).
-- **Secrets**: the workflow needs none and gets read-only `contents` permission.
+## Tone guides for PR texts (issue #2)
+Agents that write PR texts (press releases, announcements, social posts, newsletters, pull-request descriptions) should sound like the company, not like a default model. A **tone guide** is a knowledge note any agent can fetch; adding a new tone is adding one markdown file.
+- **Format**: a note with frontmatter `type: tone`, `title`, `applies_to` (e.g. `[press-release, social, email, pr-description]`), `language`, optional `default: true` (one per KB). Body sections, all short: *Voice* (3–5 adjectives with a one-line meaning each), *Audience*, *Do*, *Don't*, *Words* (prefer / avoid), *Examples* (one good, one bad, with why). Template at `docs/templates/tone.md`.
+- **Serving**: each tone is an MCP **prompt** `tone/<name>` (same mechanism as `type: skill`), so the user or agent picks it in the client; it is also found by `search kind=knowledge` and `note`. The `sources` tool lists available tones so an agent can ask which one applies.
+- **Adding/changing a tone**: drop the file into the KB, or an agent calls `propose` (e.g. after the user corrects a text) and a human approves — the same proposal flow as any note, so tone changes are reviewed and in git history.
+- **No new engine**: Hoard stores and serves the guide; the agent's own model applies it. No style checker in v1.
 
 ## Host traps
 Cloudflare items below are contained in `hoard-worker` unless tagged with a CF id (see `portability.md`).
