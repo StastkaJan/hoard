@@ -76,7 +76,9 @@ fn initialize_list_search_read() {
         "clientInfo": { "name": "test", "version": "0" } } });
     let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
 
-    // Before indexing: a hint, not an error.
+    // Before indexing, with another process holding the indexer lock: a hint, not an error.
+    let lock = std::fs::File::create(home.path().join("index.lock")).unwrap();
+    lock.try_lock().unwrap();
     let r = session(
         home.path(),
         &[
@@ -86,6 +88,7 @@ fn initialize_list_search_read() {
     );
     let (t, err) = text(&r[1]);
     assert!(!err && t.contains("hoard index"), "{t}");
+    drop(lock);
 
     hoard(home.path(), &["index"]);
     let r = session(

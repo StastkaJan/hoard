@@ -3,6 +3,8 @@
 use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hoard_core::model::{File, Source, SourceKind, Symbol};
@@ -13,7 +15,7 @@ use hoard_core::secrets::redact;
 
 use crate::embed::{self, Embed};
 use crate::store::{Filter, KeywordHit, Store};
-use crate::{config, guard, ingest, sources};
+use crate::{config, guard, indexer, ingest, sources};
 
 /// Candidates fetched per list before fusion.
 const CANDIDATES: usize = 50;
@@ -29,6 +31,9 @@ pub struct Services {
     embedder: OnceCell<Option<Box<dyn Embed>>>,
     embed_warned: Cell<bool>,
     batch: usize,
+    /// Set once this process holds `index.lock` (`try_become_indexer`); the flag is set when
+    /// the background initial index has finished.
+    indexer: OnceCell<(std::fs::File, Arc<AtomicBool>)>,
 }
 
 /// What one `index` run did to one source.
@@ -94,6 +99,7 @@ impl Services {
             embedder: OnceCell::new(),
             embed_warned: Cell::new(false),
             batch: embed::DEFAULT_BATCH,
+            indexer: OnceCell::new(),
         })
     }
 
@@ -155,7 +161,56 @@ impl Services {
         Ok(picked.iter().map(|s| self.index_source(s)).collect())
     }
 
+    /// Brings `rels` (`/`-separated files or dirs under the root of `source`) in line with
+    /// disk, as `index` does for the whole source: the watcher's per-path update.
+    pub fn refresh(&mut self, source: &str, rels: &[String]) -> Result<IndexReport, String> {
+        let src = self.known(source)?.clone();
+        self.index_under(&src, rels)
+    }
+
+    /// For long-running surfaces, called on every request: if `index.lock` is free, this
+    /// process becomes the indexer and, in a background thread with its own connection,
+    /// indexes all sources and then watches them until it exits.
+    pub fn try_become_indexer(&self) {
+        if self.indexer.get().is_some() {
+            return;
+        }
+        let lock = match indexer::try_lock() {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return,
+            Err(e) => return eprintln!("indexer: {e}"),
+        };
+        eprintln!("indexer: holding lock");
+        let done = Arc::new(AtomicBool::new(false));
+        let _ = self.indexer.set((lock, done.clone()));
+        std::thread::spawn(move || {
+            let mut svc = match Services::local() {
+                Ok(svc) => svc,
+                Err(e) => return eprintln!("indexer: {e}"),
+            };
+            let results = svc.index(None);
+            done.store(true, Ordering::Relaxed);
+            for r in results.into_iter().flatten() {
+                match r {
+                    Ok(r) => eprintln!(
+                        "index: {}: changed {}, deleted {}, embedded {}",
+                        r.source, r.changed, r.deleted, r.embedded
+                    ),
+                    Err(e) => eprintln!("index: {e}"),
+                }
+            }
+            if let Err(e) = indexer::watch(&mut svc, &[]) {
+                eprintln!("indexer: {e}");
+            }
+        });
+    }
+
     fn index_source(&mut self, src: &Source) -> Result<IndexReport, String> {
+        self.index_under(src, &[String::new()])
+    }
+
+    /// `rels` are files or dirs under the root; `""` is the whole source.
+    fn index_under(&mut self, src: &Source, rels: &[String]) -> Result<IndexReport, String> {
         let t0 = Instant::now();
         let root = Path::new(&src.root);
         // A missing root must not look like "every file deleted".
@@ -163,51 +218,63 @@ impl Services {
             return Err(format!("{}: {} is not a directory", src.name, src.root));
         }
         db(self.store.upsert_source(src))?;
-        let mut known = db(self.store.file_hashes(&src.name))?;
-        let paths = sources::walk(root);
-        let (mut changed, mut skipped) = (0, 0);
-        for path in &paths {
-            let Ok(bytes) = std::fs::read(root.join(path)) else {
-                skipped += 1;
-                continue;
-            };
-            // Redacted before hashing, so what is checked is exactly what is stored.
-            let (text, redacted) = redact(&normalize(&bytes));
-            let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-            if known.remove(path).as_ref() == Some(&hash) {
-                continue;
+        let mut all_known = db(self.store.file_hashes(&src.name))?;
+        let (mut scanned, mut changed, mut deleted, mut skipped) = (0, 0, 0, 0);
+        for rel in rels {
+            let mut known: HashMap<String, String> = all_known
+                .extract_if(|p, _| {
+                    rel.is_empty()
+                        || p == rel
+                        || p.strip_prefix(rel.as_str())
+                            .is_some_and(|r| r.starts_with('/'))
+                })
+                .collect();
+            let paths = sources::walk_under(root, rel);
+            for path in &paths {
+                let Ok(bytes) = std::fs::read(root.join(path)) else {
+                    skipped += 1;
+                    continue;
+                };
+                // Redacted before hashing, so what is checked is exactly what is stored.
+                let (text, redacted) = redact(&normalize(&bytes));
+                let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+                if known.remove(path).as_ref() == Some(&hash) {
+                    continue;
+                }
+                for line in redacted {
+                    eprintln!("redact (secret): {path}:{line}");
+                }
+                let file = File {
+                    source: src.name.clone(),
+                    path: path.clone(),
+                    lang: ingest::lang_of(path).unwrap_or("text").to_string(),
+                    hash,
+                    is_test: ingest::is_test_path(path),
+                };
+                // shortcut: chunker and tag queries each parse the file; share the tree if indexing gets slow.
+                let (defs, refs) = ingest::symbols::extract(path, &text);
+                db(self.store.replace_file_with(
+                    &file,
+                    &ingest::chunk_file(path, &text),
+                    &defs,
+                    &refs,
+                ))?;
+                changed += 1;
             }
-            for line in redacted {
-                eprintln!("redact (secret): {path}:{line}");
+            // Left in `known`: gone from the walk, or walked but unreadable (keep those indexed).
+            let gone: Vec<String> = known.into_keys().filter(|p| !paths.contains(p)).collect();
+            for path in &gone {
+                db(self.store.delete_file(&src.name, path))?;
             }
-            let file = File {
-                source: src.name.clone(),
-                path: path.clone(),
-                lang: ingest::lang_of(path).unwrap_or("text").to_string(),
-                hash,
-                is_test: ingest::is_test_path(path),
-            };
-            // shortcut: chunker and tag queries each parse the file; share the tree if indexing gets slow.
-            let (defs, refs) = ingest::symbols::extract(path, &text);
-            db(self.store.replace_file_with(
-                &file,
-                &ingest::chunk_file(path, &text),
-                &defs,
-                &refs,
-            ))?;
-            changed += 1;
-        }
-        // Left in `known`: gone from the walk, or walked but unreadable (keep those indexed).
-        let gone: Vec<String> = known.into_keys().filter(|p| !paths.contains(p)).collect();
-        for path in &gone {
-            db(self.store.delete_file(&src.name, path))?;
+            scanned += paths.len();
+            deleted += gone.len();
         }
         let embedded = self.embed_pending(&src.name)?;
         Ok(IndexReport {
             source: src.name.clone(),
-            scanned: paths.len(),
+            scanned,
             changed,
-            deleted: gone.len(),
+            deleted,
             skipped,
             embedded,
             elapsed: t0.elapsed(),
@@ -314,6 +381,10 @@ impl Backend for Services {
                     kind: s.kind,
                     root: s.root.clone(),
                     indexed: self.counts(&s.name)?,
+                    indexing: self
+                        .indexer
+                        .get()
+                        .is_some_and(|(_, done)| !done.load(Ordering::Relaxed)),
                 })
             })
             .collect()

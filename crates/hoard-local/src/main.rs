@@ -7,6 +7,7 @@ use hoard_core::model::{Source, SourceKind};
 use hoard_core::rank::FileHits;
 use hoard_local::compose::{IndexReport, Mode, SearchOpts, Services};
 use hoard_local::config::{self, Config};
+use hoard_local::indexer;
 
 #[derive(Parser)]
 #[command(name = "hoard", version, about)]
@@ -39,7 +40,12 @@ enum Command {
     /// List sources
     Sources,
     /// Index new and changed files of one source, or all
-    Index { name: Option<String> },
+    Index {
+        name: Option<String>,
+        /// Then keep re-indexing changed files until interrupted
+        #[arg(long)]
+        watch: bool,
+    },
     /// Search the index
     Search {
         query: String,
@@ -90,9 +96,7 @@ fn main() -> ExitCode {
             Ok(())
         }),
         Command::Sources => Services::local().and_then(|svc| print_sources(&svc)),
-        Command::Index { name } => Services::local()
-            .and_then(|mut svc| svc.index(name.as_deref()))
-            .and_then(|results| print_reports(&results)),
+        Command::Index { name, watch } => index(name, watch),
         Command::Search {
             query,
             json,
@@ -156,6 +160,20 @@ fn add(
     cfg.save(cfg_path)?;
     println!("added {name} ({root})");
     Ok(())
+}
+
+/// Index writes happen only in the holder of `index.lock`.
+fn index(name: Option<String>, watch: bool) -> Result<(), String> {
+    let _lock = indexer::try_lock()?.ok_or(indexer::HELD)?;
+    let mut svc = Services::local()?;
+    let indexed = print_reports(&svc.index(name.as_deref())?);
+    if !watch {
+        return indexed;
+    }
+    if let Err(e) = indexed {
+        eprintln!("error: {e}");
+    }
+    indexer::watch(&mut svc, &Vec::from_iter(name))
 }
 
 fn print_sources(svc: &Services) -> Result<(), String> {

@@ -250,10 +250,33 @@ async fn search(b: &impl Backend, args: Value) -> Result<String, String> {
         expand: a.expand,
     };
     let files = b.search(&p).await?;
-    if !files.is_empty() {
-        return Ok(format_hits(&files));
-    }
     let srcs = b.sources().await?;
+    let pending: Vec<&str> = srcs
+        .iter()
+        .filter(|s| s.indexing && s.indexed.is_none_or(|(f, _)| f == 0))
+        .filter(|s| p.sources.is_empty() || p.sources.contains(&s.name))
+        .map(|s| s.name.as_str())
+        .collect();
+    let note = (!pending.is_empty()).then(|| {
+        format!(
+            "partial: true ({} still being indexed in the background; search again shortly)",
+            pending.join(", ")
+        )
+    });
+    if !files.is_empty() {
+        return Ok(match note {
+            Some(n) => format!(
+                "{n}
+
+{}",
+                format_hits(&files)
+            ),
+            None => format_hits(&files),
+        });
+    }
+    if let Some(n) = note {
+        return Ok(n);
+    }
     Ok(if srcs.is_empty() {
         "No sources registered. Run `hoard add <path>` and `hoard index` in a terminal.".into()
     } else if srcs.iter().all(|s| s.indexed.is_none_or(|(f, _)| f == 0)) {
@@ -493,8 +516,10 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct Fake {
         indexed: bool,
+        indexing: bool,
     }
 
     impl Backend for Fake {
@@ -542,6 +567,7 @@ mod tests {
                 kind: SourceKind::Code,
                 root: "/r/app".into(),
                 indexed: self.indexed.then_some((1, 2)),
+                indexing: self.indexing,
             }])
         }
         async fn symbol(
@@ -611,7 +637,14 @@ mod tests {
     }
 
     fn rpc(msg: Value) -> Value {
-        rpc_with(&Fake { indexed: true }, msg).unwrap()
+        rpc_with(
+            &Fake {
+                indexed: true,
+                ..Fake::default()
+            },
+            msg,
+        )
+        .unwrap()
     }
 
     fn req(method: &str, params: Value) -> Value {
@@ -656,7 +689,10 @@ mod tests {
 
     #[test]
     fn notifications_and_responses_get_no_answer() {
-        let b = Fake { indexed: true };
+        let b = Fake {
+            indexed: true,
+            ..Fake::default()
+        };
         let n = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         assert!(rpc_with(&b, n).is_none());
         assert!(rpc_with(&b, json!({ "jsonrpc": "2.0", "id": 1, "result": {} })).is_none());
@@ -706,7 +742,10 @@ mod tests {
         );
         let unknown = rpc(req("tools/call", json!({ "name": "history" })));
         assert_eq!(code(&unknown), INVALID_PARAMS);
-        let b = Fake { indexed: true };
+        let b = Fake {
+            indexed: true,
+            ..Fake::default()
+        };
         let parse = pollster::block_on(handle(&b, "{not json")).unwrap();
         assert!(
             parse.contains("-32700") && parse.contains("\"id\":null"),
@@ -717,7 +756,10 @@ mod tests {
 
     #[test]
     fn search_formats_hits_and_clamps_limit() {
-        let b = Fake { indexed: true };
+        let b = Fake {
+            indexed: true,
+            ..Fake::default()
+        };
         let (text, err) = call_tool(&b, "search", json!({ "query": "parse_args", "limit": 99 }));
         assert!(!err);
         assert_eq!(
@@ -732,7 +774,10 @@ mod tests {
 
     #[test]
     fn tool_failures_are_results_with_is_error() {
-        let b = Fake { indexed: true };
+        let b = Fake {
+            indexed: true,
+            ..Fake::default()
+        };
         let (text, err) = call_tool(&b, "search", json!({ "query": "boom" }));
         assert!(err && text.contains("broken"), "{text}");
         let (text, err) = call_tool(&b, "search", json!({}));
@@ -754,7 +799,10 @@ mod tests {
 
     #[test]
     fn huge_query_is_refused_fast_without_echo() {
-        let b = Fake { indexed: true };
+        let b = Fake {
+            indexed: true,
+            ..Fake::default()
+        };
         let q = "zebra ".repeat(200 * 1024 / 6);
         let t = std::time::Instant::now();
         let (text, err) = call_tool(&b, "search", json!({ "query": q }));
@@ -767,7 +815,10 @@ mod tests {
 
     #[test]
     fn unranged_read_is_capped_at_400_lines() {
-        let b = Fake { indexed: true };
+        let b = Fake {
+            indexed: true,
+            ..Fake::default()
+        };
         let read = |args: Value| call_tool(&b, "read", args).0;
         let t = read(json!({ "source": "app", "path": "lines1000" }));
         assert_eq!(t.lines().count(), 401);
@@ -782,16 +833,28 @@ mod tests {
 
     #[test]
     fn empty_index_hints_hoard_index() {
-        let b = Fake { indexed: false };
+        let b = Fake::default();
         let (text, err) = call_tool(&b, "search", json!({ "query": "x" }));
         assert!(!err && text.contains("hoard index"), "{text}");
+        // This process holds the lock and is indexing: partial, not the hint.
+        let b = Fake {
+            indexing: true,
+            ..Fake::default()
+        };
+        let (text, err) = call_tool(&b, "search", json!({ "query": "x" }));
+        assert!(!err && text.starts_with("partial: true (app "), "{text}");
+        let (text, _) = call_tool(&b, "search", json!({ "query": "x", "sources": ["other"] }));
+        assert!(text.contains("hoard index"), "{text}");
         let (text, _) = call_tool(&b, "sources", Value::Null);
         assert_eq!(text, "app (code) /r/app: not indexed");
     }
 
     #[test]
     fn symbol_references_outline_format() {
-        let b = Fake { indexed: true };
+        let b = Fake {
+            indexed: true,
+            ..Fake::default()
+        };
         let (t, err) = call_tool(&b, "symbol", json!({ "name": "parse_args" }));
         assert!(!err);
         assert_eq!(

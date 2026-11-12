@@ -27,6 +27,7 @@ pollster = "1"
 fastembed = { version = "7.7.0", default-features = false, features = ["onnx", "ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"] }
 ureq = { version = "3.5.1", features = ["json"] }
 sqlite-vec = "0.1"
+notify = "8"
 
 [dev-dependencies]
 tempfile = "3"

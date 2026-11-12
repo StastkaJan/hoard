@@ -21,12 +21,21 @@ pub(crate) const MAX_BYTES: u64 = 1024 * 1024;
 /// files over 1 MB, binaries (NUL in the first 8 KB) and secret paths. Secret lines are
 /// redacted by the indexer, on the text it indexes.
 pub fn walk(root: &Path) -> Vec<String> {
+    walk_under(root, "")
+}
+
+/// [`walk`] restricted to `rel` (a `/`-separated file or dir under `root`; `""` = all).
+/// Only `rel`'s ancestors are descended, so their ignore files still apply.
+pub fn walk_under(root: &Path, rel: &str) -> Vec<String> {
+    let target = root.join(rel);
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
-        .filter_entry(|e| {
-            !(e.file_type().is_some_and(|t| t.is_dir())
-                && DEFAULT_IGNORES.contains(&e.file_name().to_string_lossy().as_ref()))
+        .filter_entry(move |e| {
+            let p = e.path();
+            (target.starts_with(p) || p.starts_with(&target))
+                && !(e.file_type().is_some_and(|t| t.is_dir())
+                    && DEFAULT_IGNORES.contains(&e.file_name().to_string_lossy().as_ref()))
         })
         .build();
     let mut files = Vec::new();

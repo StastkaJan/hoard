@@ -13,6 +13,8 @@ pub fn run(svc: &Services) -> Result<(), String> {
         if line.trim().is_empty() {
             continue;
         }
+        // Lazy takeover: if the indexer process exited, the next request makes this one it.
+        svc.try_become_indexer();
         // The local Backend never awaits I/O, so a blocking poll loop is enough (no runtime).
         if let Some(reply) = pollster::block_on(hoard_core::mcp::handle(svc, &line)) {
             writeln!(out, "{reply}")

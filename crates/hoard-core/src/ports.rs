@@ -32,6 +32,8 @@ pub struct SourceInfo {
     pub root: String,
     /// `(files, chunks)`; `None` if never indexed.
     pub indexed: Option<(i64, i64)>,
+    /// This process is running the initial background index (it holds the indexer lock).
+    pub indexing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
