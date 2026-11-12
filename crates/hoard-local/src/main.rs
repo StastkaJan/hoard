@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 use hoard_core::eval;
 use hoard_core::model::{Source, SourceKind};
 use hoard_core::rank::FileHits;
-use hoard_local::compose::{IndexReport, SearchOpts, Services};
+use hoard_local::compose::{IndexReport, Mode, SearchOpts, Services};
 use hoard_local::config::{self, Config};
 
 #[derive(Parser)]
@@ -55,6 +55,9 @@ enum Command {
         /// Do not exclude test files
         #[arg(long)]
         include_tests: bool,
+        /// Also show each hit's neighbouring chunks and its file header
+        #[arg(long)]
+        expand: bool,
     },
     /// Serve MCP over stdio (for agents: `claude mcp add hoard -- hoard mcp`)
     Mcp,
@@ -62,6 +65,9 @@ enum Command {
     Eval {
         #[arg(long, default_value = "eval/queries.yaml")]
         file: PathBuf,
+        /// Candidate lists: bm25 (keyword + symbol), vector, or hybrid (all)
+        #[arg(long, default_value = "hybrid", value_parser = ["bm25", "vector", "hybrid"])]
+        mode: String,
     },
 }
 
@@ -93,18 +99,28 @@ fn main() -> ExitCode {
             k,
             source,
             include_tests,
+            expand,
         } => Services::local().and_then(|svc| {
             let opts = SearchOpts {
                 sources: source.into_iter().collect(),
                 kind: None,
                 include_tests,
+                expand,
+                mode: Mode::Hybrid,
             };
             print_hits(&svc.search(&query, &opts, k)?, json)
         }),
         Command::Mcp => {
             Services::local().and_then(|svc| hoard_local::surfaces::mcp_stdio::run(&svc))
         }
-        Command::Eval { file } => run_eval(&file),
+        Command::Eval { file, mode } => run_eval(
+            &file,
+            match mode.as_str() {
+                "bm25" => Mode::Bm25,
+                "vector" => Mode::Vector,
+                _ => Mode::Hybrid,
+            },
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -181,12 +197,13 @@ fn print_sources(svc: &Services) -> Result<(), String> {
 
 fn print_report(r: &IndexReport) {
     println!(
-        "{}: scanned {}, changed {}, deleted {}, skipped {} in {:.2}s",
+        "{}: scanned {}, changed {}, deleted {}, skipped {}, embedded {} in {:.2}s",
         r.source,
         r.scanned,
         r.changed,
         r.deleted,
         r.skipped,
+        r.embedded,
         r.elapsed.as_secs_f64()
     );
 }
@@ -238,8 +255,9 @@ fn print_hits(files: &[FileHits], json: bool) -> Result<(), String> {
 }
 
 /// Indexes the eval sources into `$HOARD_HOME/eval.db` (never the user's index) and scores
-/// the ranked file paths of each query, searched within its own source.
-fn run_eval(file: &Path) -> Result<(), String> {
+/// the ranked file paths of each query, searched within its own source, with the
+/// `[embed]` provider of `$HOARD_HOME/config.toml`.
+fn run_eval(file: &Path, mode: Mode) -> Result<(), String> {
     let set = std::fs::read_to_string(file)
         .map_err(|e| e.to_string())
         .and_then(|text| eval::parse(&text))
@@ -260,7 +278,9 @@ fn run_eval(file: &Path) -> Result<(), String> {
             push: false,
         })
         .collect();
-    let mut svc = Services::open(sources, &config::hoard_home().join("eval.db"))?;
+    let embed = Config::load(&config::hoard_home().join("config.toml"))?.embed;
+    let mut svc =
+        Services::open(sources, &config::hoard_home().join("eval.db"))?.with_embed_config(embed);
     let results = svc.index(None)?;
     // Score what did index; report the failures at the end.
     let indexed = print_reports(&results);
@@ -273,6 +293,7 @@ fn run_eval(file: &Path) -> Result<(), String> {
     let s = eval::score(&set, 5, |q| {
         let opts = SearchOpts {
             sources: vec![q.source.clone()],
+            mode,
             ..SearchOpts::default()
         };
         match svc.search(&q.query, &opts, 10) {

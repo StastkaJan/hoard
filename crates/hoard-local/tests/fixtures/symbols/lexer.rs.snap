@@ -1,0 +1,22 @@
+def constant MAX_TOKEN parent=- 6-6 | const MAX_TOKEN: usize = 256; | doc=-
+def enum Token parent=- 10-14 | pub enum Token { | doc=One lexed token.
+def struct Lexer parent=- 17-20 | pub struct Lexer<'a> { | doc=Lexer state over one input string.
+def method new parent=Lexer 23-25 | pub fn new(input: &'a str) -> Self { | doc=-
+def method word parent=Lexer 28-34 | pub fn word(&mut self) -> Option<&'a str> { | doc=Next whitespace-separated word, if any.
+def method fmt parent=Token 38-40 | fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { | doc=-
+def function keyword parent=- 44-135 | pub fn keyword(word: &str) -> Option<&'static str> { | doc=Maps an upper-case word to its keyword, if it is one.
+def function counts parent=- 137-143 | pub fn counts(words: &[&str]) -> HashMap<String, usize> { | doc=-
+ref trim_start 29 | let rest = self.input[self.pos..].trim_start();
+ref len 30 | let start = self.input.len() - rest.len();
+ref len 30 | let start = self.input.len() - rest.len();
+ref find 31 | let len = rest.find(char::is_whitespace).unwrap_or(rest.len()).min(MAX_TOKEN);
+ref unwrap_or 31 | let len = rest.find(char::is_whitespace).unwrap_or(rest.len()).min(MAX_TOKEN);
+ref len 31 | let len = rest.find(char::is_whitespace).unwrap_or(rest.len()).min(MAX_TOKEN);
+ref min 31 | let len = rest.find(char::is_whitespace).unwrap_or(rest.len()).min(MAX_TOKEN);
+ref then 33 | (len > 0).then(|| &self.input[start..start + len])
+ref write 39 | write!(f, "{self:?}")
+ref Some 134 | Some(kw)
+ref new 138 | let mut out = HashMap::new();
+ref entry 140 | *out.entry(w.to_string()).or_default() += 1;
+ref to_string 140 | *out.entry(w.to_string()).or_default() += 1;
+ref or_default 140 | *out.entry(w.to_string()).or_default() += 1;

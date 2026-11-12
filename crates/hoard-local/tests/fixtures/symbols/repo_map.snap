@@ -1,0 +1,36 @@
+inventory.py
+  log = logging.getLogger(__name__)
+  class Item:
+  class Inventory:
+  def __init__(self):
+  def add(self, item):
+  def remove(self, sku, qty):
+  def low_stock(self):
+  def total(self):
+  def parse_line(line):
+  def load(self, lines):
+  def dump(self):
+  def undo(self):
+  def report(self):
+  def main():
+lexer.rs
+  const MAX_TOKEN: usize = 256;
+  pub enum Token {
+  pub struct Lexer<'a> {
+  pub fn new(input: &'a str) -> Self {
+  pub fn word(&mut self) -> Option<&'a str> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+  pub fn keyword(word: &str) -> Option<&'static str> {
+  pub fn counts(words: &[&str]) -> HashMap<String, usize> {
+users.ts
+  export interface User {
+  export type UserId = User["id"];
+  export const getUserById = async (id: UserId): Promise<User | undefined> => {
+  export class UserService {
+  label(user: User): string {
+  export function clearCache(): void {
+Badge.tsx
+  type Props = { label: string; count?: number };
+  export function Badge({ label, count = 0 }: Props) {
+broken.js
+  function start(port {

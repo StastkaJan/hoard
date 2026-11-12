@@ -1,15 +1,17 @@
 //! Composition root: config + store built once; surfaces get `&Services` and never name `store::`.
 
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use hoard_core::model::{File, Source, SourceKind};
-use hoard_core::ports::{Backend, Caps, SearchParams, SourceInfo};
+use hoard_core::model::{File, Source, SourceKind, Symbol};
+use hoard_core::ports::{Backend, Caps, RefHit, SearchParams, SourceInfo, SymbolHit};
 use hoard_core::query;
 use hoard_core::rank::{self, Candidate, DEFAULT_TOKEN_BUDGET, FileHits, List};
 use hoard_core::secrets::redact;
 
+use crate::embed::{self, Embed};
 use crate::store::{Filter, KeywordHit, Store};
 use crate::{config, guard, ingest, sources};
 
@@ -21,6 +23,12 @@ pub struct Services {
     store: Store,
     /// `sources` is the whole registry, so indexed sources missing from it may be dropped.
     prune: bool,
+    /// `[embed]`; `None` = keyword only.
+    embed_cfg: Option<config::Embed>,
+    /// Built on first use, so commands that never embed never load a model.
+    embedder: OnceCell<Option<Box<dyn Embed>>>,
+    embed_warned: Cell<bool>,
+    batch: usize,
 }
 
 /// What one `index` run did to one source.
@@ -35,6 +43,8 @@ pub struct IndexReport {
     pub deleted: usize,
     /// Returned by the walker but unreadable at index time.
     pub skipped: usize,
+    /// Chunks given a vector this run.
+    pub embedded: usize,
     pub elapsed: Duration,
 }
 
@@ -45,6 +55,19 @@ pub struct SearchOpts {
     /// `None` searches code and knowledge.
     pub kind: Option<SourceKind>,
     pub include_tests: bool,
+    /// Add neighbour and header chunks of each hit.
+    pub expand: bool,
+    pub mode: Mode,
+}
+
+/// Which candidate lists `search` fuses (`hoard eval --mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// Keyword + symbol.
+    Bm25,
+    Vector,
+    #[default]
+    Hybrid,
 }
 
 fn db<T>(r: rusqlite::Result<T>) -> Result<T, String> {
@@ -57,7 +80,7 @@ impl Services {
     pub fn local() -> Result<Self, String> {
         let path = config::hoard_home().join("config.toml");
         let cfg = config::Config::load(&path)?;
-        let mut svc = Self::open(cfg.sources, &Store::default_path())?;
+        let mut svc = Self::open(cfg.sources, &Store::default_path())?.with_embed_config(cfg.embed);
         svc.prune = path.exists();
         Ok(svc)
     }
@@ -67,7 +90,28 @@ impl Services {
             sources,
             store: db(Store::open(db_path))?,
             prune: true,
+            embed_cfg: None,
+            embedder: OnceCell::new(),
+            embed_warned: Cell::new(false),
+            batch: embed::DEFAULT_BATCH,
         })
+    }
+
+    /// Embeds with the `[embed]` provider (built lazily); `None` or `none` = keyword only.
+    pub fn with_embed_config(mut self, cfg: Option<config::Embed>) -> Self {
+        self.batch = cfg
+            .as_ref()
+            .and_then(|c| c.batch)
+            .unwrap_or(embed::DEFAULT_BATCH)
+            .max(1);
+        self.embed_cfg = cfg;
+        self
+    }
+
+    /// Embeds with `e` (tests use a fake).
+    pub fn with_embedder(self, e: Box<dyn Embed>) -> Self {
+        let _ = self.embedder.set(Some(e));
+        self
     }
 
     pub fn sources(&self) -> &[Source] {
@@ -107,6 +151,7 @@ impl Services {
                 eprintln!("prune: {stale} (not in config)");
             }
         }
+        self.prepare_vectors()?;
         Ok(picked.iter().map(|s| self.index_source(s)).collect())
     }
 
@@ -142,9 +187,14 @@ impl Services {
                 hash,
                 is_test: ingest::is_test_path(path),
             };
-            db(self
-                .store
-                .replace_file(&file, &ingest::chunk_file(path, &text)))?;
+            // shortcut: chunker and tag queries each parse the file; share the tree if indexing gets slow.
+            let (defs, refs) = ingest::symbols::extract(path, &text);
+            db(self.store.replace_file_with(
+                &file,
+                &ingest::chunk_file(path, &text),
+                &defs,
+                &refs,
+            ))?;
             changed += 1;
         }
         // Left in `known`: gone from the walk, or walked but unreadable (keep those indexed).
@@ -152,18 +202,20 @@ impl Services {
         for path in &gone {
             db(self.store.delete_file(&src.name, path))?;
         }
+        let embedded = self.embed_pending(&src.name)?;
         Ok(IndexReport {
             source: src.name.clone(),
             scanned: paths.len(),
             changed,
             deleted: gone.len(),
             skipped,
+            embedded,
             elapsed: t0.elapsed(),
         })
     }
 
-    /// Keyword + exact-symbol candidates, fused and boosted, grouped by file within the
-    /// default token budget.
+    /// Keyword, exact-symbol and vector candidates (per `opts.mode`), fused and boosted,
+    /// grouped by file within the default token budget.
     pub fn search(
         &self,
         q: &str,
@@ -175,15 +227,24 @@ impl Services {
             sources: opts.sources.clone(),
             kind: opts.kind,
         };
-        let keyword = db(self
-            .store
-            .keyword_candidates(&analyzed.fts_terms, &filter, CANDIDATES))?;
-        let mut symbol = Vec::new();
-        for id in &analyzed.symbols {
-            symbol.extend(db(self.store.symbol_candidates(id, &filter, CANDIDATES))?);
+        let (mut keyword, mut symbol, mut vector) = (Vec::new(), Vec::new(), Vec::new());
+        if opts.mode != Mode::Vector {
+            keyword = db(self
+                .store
+                .keyword_candidates(&analyzed.fts_terms, &filter, CANDIDATES))?;
+            for id in &analyzed.symbols {
+                symbol.extend(db(self.store.symbol_candidates(id, &filter, CANDIDATES))?);
+            }
+        }
+        if opts.mode != Mode::Bm25 {
+            vector = self.vector_hits(q, &filter)?;
         }
         let mut by_id: HashMap<i64, Candidate> = HashMap::new();
-        for (list, hits) in [(List::Keyword, keyword), (List::Symbol, symbol)] {
+        for (list, hits) in [
+            (List::Keyword, keyword),
+            (List::Symbol, symbol),
+            (List::Vector, vector),
+        ] {
             let mut rank = 0;
             for h in hits {
                 let c = by_id.entry(h.chunk_id).or_insert_with(|| candidate(&h));
@@ -195,7 +256,23 @@ impl Services {
             }
         }
         let scored = rank::score(by_id.into_values().collect(), &analyzed, opts.include_tests);
-        Ok(rank::shape(&scored, limit, DEFAULT_TOKEN_BUDGET))
+        if !opts.expand {
+            return Ok(rank::shape(&scored, limit, DEFAULT_TOKEN_BUDGET));
+        }
+        let top = &scored[..limit.min(scored.len())];
+        let ids: Vec<i64> = top.iter().map(|s| s.candidate.id).collect();
+        let context = db(self.store.context_chunks(&ids))?;
+        let all = rank::with_context(top, context.iter().map(candidate).collect());
+        Ok(rank::shape(&all, all.len(), DEFAULT_TOKEN_BUDGET))
+    }
+}
+
+impl Services {
+    fn known(&self, source: &str) -> Result<&Source, String> {
+        self.sources
+            .iter()
+            .find(|s| s.name == source)
+            .ok_or_else(|| format!("no source named {source}"))
     }
 }
 
@@ -205,6 +282,8 @@ impl Backend for Services {
             sources: p.sources.clone(),
             kind: p.kind,
             include_tests: p.include_tests,
+            expand: p.expand,
+            mode: Mode::Hybrid,
         };
         Services::search(self, &p.query, &opts, p.limit)
     }
@@ -240,11 +319,124 @@ impl Backend for Services {
             .collect()
     }
 
+    async fn symbol(
+        &self,
+        name: &str,
+        source: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SymbolHit>, String> {
+        db(self.store.symbols_by_name(name, source, limit))
+    }
+
+    async fn references(
+        &self,
+        name: &str,
+        source: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RefHit>, String> {
+        db(self.store.references(name, source, limit))
+    }
+
+    async fn outline(&self, source: &str, path: &str) -> Result<Vec<Symbol>, String> {
+        self.known(source)?;
+        if !db(self.store.has_file(source, path))? {
+            return Err(format!("{source}: {path} is not indexed"));
+        }
+        db(self.store.outline(source, path))
+    }
+
+    async fn repo_map(&self, source: &str, budget_tokens: usize) -> Result<String, String> {
+        self.known(source)?;
+        let rows = db(self.store.map_rows(source))?;
+        Ok(ingest::symbols::repo_map(rows, budget_tokens))
+    }
+
     fn caps(&self) -> Caps {
         // git flips to true with `history` (plan 3.2).
         Caps {
             git: false,
             fs: true,
+        }
+    }
+}
+
+/// Embeddings: every failure warns once and falls back to keyword search (spec: works offline).
+impl Services {
+    fn embedder(&self) -> Option<&dyn Embed> {
+        self.embedder
+            .get_or_init(|| {
+                let cfg = self.embed_cfg.as_ref()?;
+                embed::from_config(cfg, &config::hoard_home().join("models")).unwrap_or_else(|e| {
+                    self.warn(&e);
+                    None
+                })
+            })
+            .as_deref()
+    }
+
+    fn warn(&self, e: &str) {
+        if !self.embed_warned.replace(true) {
+            eprintln!("warn: embeddings unavailable, keyword search only: {e}");
+        }
+    }
+
+    /// Points `chunk_vec` at the configured model; a new model rebuilds vectors only.
+    fn prepare_vectors(&self) -> Result<(), String> {
+        if let Some(e) = self.embedder()
+            && db(self.store.ensure_vectors(e.model_id(), e.dims()))?
+        {
+            eprintln!(
+                "embed: new vector table for {}, embedding all chunks",
+                e.model_id()
+            );
+        }
+        Ok(())
+    }
+
+    /// Embeds the chunks of `source` that have no vector yet, in batches; returns how many.
+    /// A failed batch stops this source; its chunks are retried on the next index run.
+    fn embed_pending(&self, source: &str) -> Result<usize, String> {
+        let Some(e) = self.embedder() else {
+            return Ok(0);
+        };
+        let pending = db(self.store.chunks_without_vector(source))?;
+        let mut done = 0;
+        for batch in pending.chunks(self.batch) {
+            let texts: Vec<String> = batch.iter().map(|(_, t)| t.clone()).collect();
+            match e.documents(&texts) {
+                Ok(vecs) => {
+                    let rows: Vec<(i64, Vec<f32>)> =
+                        batch.iter().map(|(id, _)| *id).zip(vecs).collect();
+                    db(self.store.put_vectors(&rows))?;
+                    done += rows.len();
+                }
+                Err(err) => {
+                    self.warn(&err);
+                    break;
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    /// Nearest chunks to the query, if the index holds vectors of the configured model.
+    fn vector_hits(&self, q: &str, filter: &Filter) -> Result<Vec<KeywordHit>, String> {
+        // Checked before the embedder so a keyword-only index never loads a model.
+        let Some(stored) = db(self.store.vector_model())? else {
+            return Ok(Vec::new());
+        };
+        let Some(e) = self.embedder() else {
+            return Ok(Vec::new());
+        };
+        if stored != (e.model_id().to_string(), e.dims()) {
+            return Ok(Vec::new());
+        }
+        match e.query(q) {
+            Ok(v) => db(self.store.vector_candidates(&v, filter, CANDIDATES)),
+            Err(err) => {
+                self.warn(&err);
+                Ok(Vec::new())
+            }
         }
     }
 }

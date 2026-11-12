@@ -1,0 +1,52 @@
+def constant log parent=- 6-6 | log = logging.getLogger(__name__) | doc=-
+def class Item parent=- 10-13 | class Item: | doc=-
+def class Inventory parent=- 16-102 | class Inventory: | doc=In-memory stock keeper; big enough to be split into its methods.
+def method __init__ parent=Inventory 21-23 | def __init__(self): | doc=-
+def method add parent=Inventory 25-33 | def add(self, item): | doc=Add a new item or merge quantities into an existing one.
+def method remove parent=Inventory 35-46 | def remove(self, sku, qty): | doc=Take `qty` units out; raises when there is not enough stock.
+def method low_stock parent=Inventory 48-50 | def low_stock(self): | doc=Items at or below the low-stock threshold.
+def method total parent=Inventory 53-54 | def total(self): | doc=-
+def method parse_line parent=Inventory 57-60 | def parse_line(line): | doc=Parse `sku,name,qty` into an Item.
+def method load parent=Inventory 62-74 | def load(self, lines): | doc=Load items from CSV lines, skipping blanks and comments.
+def method dump parent=Inventory 76-81 | def dump(self): | doc=Inverse of load.
+def method undo parent=Inventory 83-92 | def undo(self): | doc=Revert the last history entry.
+def method report parent=Inventory 94-102 | def report(self): | doc=Human-readable stock report, low-stock items flagged.
+def function main parent=- 105-108 | def main(): | doc=-
+ref getLogger 6 | log = logging.getLogger(__name__)
+ref get 27 | existing = self.items.get(item.sku)
+ref append 32 | self.history.append(("add", item.sku, item.qty))
+ref info 33 | log.info("added %s x%d", item.sku, item.qty)
+ref get 37 | item = self.items.get(sku)
+ref KeyError 39 | raise KeyError(sku)
+ref ValueError 41 | raise ValueError(f"only {item.qty} of {sku} left")
+ref append 43 | self.history.append(("remove", sku, qty))
+ref values 50 | return [i for i in self.items.values() if i.qty <= self.LOW_STOCK]
+ref sum 54 | return sum(i.qty for i in self.items.values())
+ref values 54 | return sum(i.qty for i in self.items.values())
+ref strip 59 | sku, name, qty = (part.strip() for part in line.split(","))
+ref split 59 | sku, name, qty = (part.strip() for part in line.split(","))
+ref Item 60 | return Item(sku=sku, name=name, qty=int(qty))
+ref int 60 | return Item(sku=sku, name=name, qty=int(qty))
+ref enumerate 65 | for n, line in enumerate(lines, start=1):
+ref strip 66 | line = line.strip()
+ref startswith 67 | if not line or line.startswith("#"):
+ref add 70 | self.add(self.parse_line(line))
+ref parse_line 70 | self.add(self.parse_line(line))
+ref warning 73 | log.warning("bad line %d: %r", n, line)
+ref sorted 79 | for item in sorted(self.items.values(), key=lambda i: i.sku):
+ref values 79 | for item in sorted(self.items.values(), key=lambda i: i.sku):
+ref append 80 | rows.append(f"{item.sku},{item.name},{item.qty}")
+ref pop 87 | op, sku, qty = self.history.pop()
+ref setdefault 91 | self.items.setdefault(sku, Item(sku, sku, 0)).qty += qty
+ref Item 91 | self.items.setdefault(sku, Item(sku, sku, 0)).qty += qty
+ref low_stock 96 | low = {i.sku for i in self.low_stock()}
+ref sorted 98 | for item in sorted(self.items.values(), key=lambda i: i.sku):
+ref values 98 | for item in sorted(self.items.values(), key=lambda i: i.sku):
+ref append 100 | lines.append(f"{item.sku:<8} {item.name:<20} {item.qty:>5}{flag}")
+ref append 101 | lines.append(f"total: {self.total}")
+ref join 102 | return "\n".join(lines)
+ref Inventory 106 | inv = Inventory()
+ref add 107 | inv.add(Item("A1", "bolt", 10))
+ref Item 107 | inv.add(Item("A1", "bolt", 10))
+ref print 108 | print(inv.total)
+ref main 112 | main()

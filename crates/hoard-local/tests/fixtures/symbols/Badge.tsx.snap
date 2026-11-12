@@ -1,0 +1,3 @@
+def type Props parent=- 3-3 | type Props = { label: string; count?: number }; | doc=-
+def function Badge parent=- 5-11 | export function Badge({ label, count = 0 }: Props) { | doc=-
+ref Props 5 | export function Badge({ label, count = 0 }: Props) {

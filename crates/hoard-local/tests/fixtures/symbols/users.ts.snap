@@ -1,0 +1,14 @@
+def interface User parent=- 5-8 | export interface User { | doc=-
+def type UserId parent=- 10-10 | export type UserId = User["id"]; | doc=-
+def function getUserById parent=- 15-21 | export const getUserById = async (id: UserId): Promise<User | undefined> => { | doc=Fetch one user, cached.
+def class UserService parent=- 23-29 | export class UserService { | doc=-
+def method label parent=UserService 26-28 | label(user: User): string { | doc=-
+def function clearCache parent=- 31-33 | export function clearCache(): void { | doc=-
+ref Map 12 | const CACHE = new Map<UserId, User>();
+ref UserId 15 | export const getUserById = async (id: UserId): Promise<User | undefined> => {
+ref has 16 | if (CACHE.has(id)) return CACHE.get(id);
+ref get 16 | if (CACHE.has(id)) return CACHE.get(id);
+ref get 17 | const row: Row | undefined = await db.get("SELECT * FROM user WHERE id = ?", id);
+ref set 19 | if (user) CACHE.set(id, user);
+ref User 26 | label(user: User): string {
+ref clear 32 | CACHE.clear();

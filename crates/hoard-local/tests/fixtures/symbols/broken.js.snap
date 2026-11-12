@@ -1,0 +1,5 @@
+def function start parent=- 4-8 | function start(port { | doc=-
+ref express 5 | const app = express();
+ref get 6 | app.get("/", (req, res) => res.send("ok"));
+ref send 6 | app.get("/", (req, res) => res.send("ok"));
+ref listen 7 | app.listen(port);

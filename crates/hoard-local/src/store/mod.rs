@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hoard_core::model::{Chunk, File, Source, SourceKind};
+use hoard_core::model::{Chunk, File, Ref, Source, SourceKind, Symbol};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Result, TransactionBehavior, params};
 
@@ -12,7 +12,11 @@ use rusqlite::{Connection, OptionalExtension, Result, TransactionBehavior, param
 const MIGRATIONS: &[&str] = &[
     include_str!("0001_init.sql"),
     include_str!("0002_porter.sql"),
+    include_str!("0003_symbols.sql"),
 ];
+
+mod symbols;
+mod vector;
 
 pub struct Store {
     db: Connection,
@@ -55,10 +59,12 @@ impl Store {
             // A missing dir surfaces as SQLITE_CANTOPEN below; no need to report it twice.
             let _ = std::fs::create_dir_all(dir);
         }
+        vector::register();
         Self::init(Connection::open(path)?)
     }
 
     pub fn open_in_memory() -> Result<Self> {
+        vector::register();
         Self::init(Connection::open_in_memory()?)
     }
 
@@ -133,6 +139,17 @@ impl Store {
 
     /// Replaces `file` and all its chunks in one transaction. `file.source` must exist.
     pub fn replace_file(&mut self, file: &File, chunks: &[Chunk]) -> Result<()> {
+        self.replace_file_with(file, chunks, &[], &[])
+    }
+
+    /// [`Self::replace_file`] plus the file's symbols and references, same transaction.
+    pub fn replace_file_with(
+        &mut self,
+        file: &File,
+        chunks: &[Chunk],
+        defs: &[Symbol],
+        refs: &[Ref],
+    ) -> Result<()> {
         let tx = self.db.transaction()?;
         let source_id: i64 = tx.query_row(
             "SELECT id FROM source WHERE name = ?1",
@@ -166,6 +183,7 @@ impl Store {
                 ])?;
             }
         }
+        symbols::insert(&tx, file_id, defs, refs)?;
         tx.commit()
     }
 

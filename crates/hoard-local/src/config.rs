@@ -16,9 +16,31 @@ pub fn hoard_home() -> PathBuf {
 pub struct Config {
     #[serde(default, rename = "source")]
     pub sources: Vec<Source>,
-    /// Tables this version does not read (`[embed]`, `[remote]`, `[serve]`), kept on save.
+    /// Missing means keyword-only (nothing is downloaded until a provider is chosen).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed: Option<Embed>,
+    /// Tables this version does not read (`[remote]`, `[serve]`), kept on save.
     #[serde(flatten)]
     pub other: toml::Table,
+}
+
+/// `[embed]`. Secrets never live here: `api_key_env` names the env var holding the key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Embed {
+    /// `local`, `ollama`, `openai` or `none`.
+    pub provider: String,
+    /// Provider's model name; `local` defaults to the eval-picked model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Base URL for `ollama` (default `http://localhost:11434`) and `openai`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// Chunks per embedding request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<usize>,
 }
 
 impl Config {
@@ -93,7 +115,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
-            "[embed]\nprovider = \"none\"\n\n[[source]]\nname = \"a\"\nroot = \"/a\"\nkind = \"code\"\n",
+            "[embed]\nprovider = \"none\"\n\n[remote]\nurl = \"https://h\"\n\n[[source]]\nname = \"a\"\nroot = \"/a\"\nkind = \"code\"\n",
         )
         .unwrap();
         let mut cfg = Config::load(&path).unwrap();
@@ -103,7 +125,8 @@ mod tests {
         cfg.save(&path).unwrap();
         let back = Config::load(&path).unwrap();
         assert_eq!(back.sources, cfg.sources);
-        assert_eq!(back.other["embed"]["provider"].as_str(), Some("none"));
+        assert_eq!(back.embed.unwrap().provider, "none");
+        assert_eq!(back.other["remote"]["url"].as_str(), Some("https://h"));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 pub mod compose;
 pub mod config;
+pub mod embed;
 pub mod guard;
 pub mod ingest;
 pub mod sources;

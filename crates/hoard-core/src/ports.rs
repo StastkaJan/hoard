@@ -1,6 +1,6 @@
 //! What a host must provide to the shared surfaces (MCP now; web API later).
 
-use crate::model::SourceKind;
+use crate::model::{SourceKind, Symbol};
 use crate::rank::FileHits;
 
 /// What the host can do; tools are listed from this, never from "which host is this".
@@ -21,6 +21,8 @@ pub struct SearchParams {
     pub kind: Option<SourceKind>,
     pub include_tests: bool,
     pub limit: usize,
+    /// Add each hit's neighbour chunks (`ord ± 1`) and its file's header chunk.
+    pub expand: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +32,23 @@ pub struct SourceInfo {
     pub root: String,
     /// `(files, chunks)`; `None` if never indexed.
     pub indexed: Option<(i64, i64)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SymbolHit {
+    pub source: String,
+    pub path: String,
+    pub symbol: Symbol,
+    /// Not an exact name match.
+    pub fuzzy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefHit {
+    pub source: String,
+    pub path: String,
+    pub line: u32,
+    pub ctx: String,
 }
 
 // cf-adapt(CF2): no Send bound because Workers futures are !Send. Remove: add `+ Send` to the futures (`-> impl Future<Output = ..> + Send`) and use the multi-thread runtime.
@@ -45,5 +64,35 @@ pub trait Backend {
         end: Option<u32>,
     ) -> Result<String, String>;
     async fn sources(&self) -> Result<Vec<SourceInfo>, String>;
+    /// Definitions named exactly `name`; if none, case-insensitive prefix/contains matches.
+    async fn symbol(
+        &self,
+        name: &str,
+        source: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SymbolHit>, String>;
+    /// Name-match references, ordered by source, path, line.
+    async fn references(
+        &self,
+        name: &str,
+        source: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RefHit>, String>;
+    /// Symbols of one indexed file in line order.
+    async fn outline(&self, source: &str, path: &str) -> Result<Vec<Symbol>, String>;
+    /// Most-referenced definitions of a source, grouped by file, within `budget_tokens`.
+    async fn repo_map(&self, source: &str, budget_tokens: usize) -> Result<String, String>;
     fn caps(&self) -> Caps;
+}
+
+// cf-adapt(CF2): no Send bound because Workers futures are !Send. Remove: add `+ Send` to the futures (`-> impl Future<Output = ..> + Send`) and use the multi-thread runtime.
+/// Text -> vector model. Documents and queries are separate calls because many models
+/// want a different prefix on each.
+#[allow(async_fn_in_trait)]
+pub trait Embedder {
+    /// Model id including the provider (`local/Xenova/bge-small-en-v1.5`); stored in `meta`.
+    fn id(&self) -> &str;
+    fn dim(&self) -> usize;
+    async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String>;
+    async fn embed_query(&self, text: &str) -> Result<Vec<f32>, String>;
 }

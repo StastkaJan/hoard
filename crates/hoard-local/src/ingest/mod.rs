@@ -1,6 +1,7 @@
 //! Ingest pipeline pieces: language detection, test-path detection and chunking.
 
 pub mod chunk;
+pub mod symbols;
 
 pub use chunk::chunk_file;
 

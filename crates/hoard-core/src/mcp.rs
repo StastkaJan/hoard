@@ -3,7 +3,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::model::SourceKind;
+use crate::model::{SourceKind, Symbol};
 use crate::ports::{Backend, Caps, SearchParams};
 use crate::rank::FileHits;
 
@@ -24,6 +24,10 @@ const MAX_LIMIT: u64 = 20;
 const MAX_QUERY_BYTES: usize = 1024;
 /// An un-ranged `read` returns at most this many lines, so one call cannot flood the context.
 const READ_LINES: usize = 400;
+const DEFAULT_REFS: u64 = 50;
+const MAX_REFS: u64 = 200;
+/// Repo map size when `outline` gets no path (~6 KB of text).
+const MAP_TOKENS: usize = 1500;
 
 type RpcResult = Result<Value, (i64, String)>;
 
@@ -90,7 +94,7 @@ fn tools(_caps: Caps) -> Value {
     json!([
         {
             "name": "search",
-            "description": "Search code and notes of all registered sources (keyword + identifier match). Use it first to find where something is defined, handled or explained; then `read` for more lines. Each hit is `[source] path:start-end symbol` followed by a snippet. Example: {\"query\": \"where is parse_args handled\"}",
+            "description": "Search code and notes of all registered sources (keyword, identifier and, when embeddings are on, meaning). Use it first to find where something is defined, handled or explained; then `read` for more lines. Each hit is `[source] path:start-end symbol` followed by a snippet. Example: {\"query\": \"where is parse_args handled\"}",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -98,7 +102,8 @@ fn tools(_caps: Caps) -> Value {
                     "sources": { "type": "array", "items": { "type": "string" }, "description": "Only these source names (see `sources`); default all" },
                     "kind": { "type": "string", "enum": ["code", "knowledge", "all"], "description": "Default all" },
                     "include_tests": { "type": "boolean", "description": "Rank test files like other files; default false (tests down-ranked)" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "description": "Max hits, default 10" }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "description": "Max hits, default 10" },
+                    "expand": { "type": "boolean", "description": "Also return each hit's neighbouring chunks and its file header, within the same size budget; default false" }
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -116,6 +121,46 @@ fn tools(_caps: Caps) -> Value {
                     "end": { "type": "integer", "minimum": 1, "description": "Last line (inclusive), default end of file. Without start and end, at most 400 lines are returned" }
                 },
                 "required": ["source", "path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "symbol",
+            "description": "Find where a name is defined (functions, methods, classes, structs, traits, interfaces, types, modules). Use it when you know an identifier and want its definition; more exact than `search`. Exact matches first; if none, similar names (case-insensitive prefix/contains), marked fuzzy. Each hit is `[source] path:start-end kind name`, then the signature line and doc comment. Example: {\"name\": \"parse_args\"}",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "One identifier, e.g. parse_args or UserService (not Type.method)" },
+                    "source": { "type": "string", "description": "Only this source; default all" }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "references",
+            "description": "Find where a name is used (call sites, `new X`, impls), grouped by file. Use it before changing a function, to see its callers. Matched by name only (confidence: name-match), so same-named symbols are not told apart. Example: {\"name\": \"parse_args\", \"source\": \"my-app\"}",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "One identifier, e.g. parse_args" },
+                    "source": { "type": "string", "description": "Only this source; default all" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_REFS, "description": "Max references, default 50" }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "outline",
+            "description": "With `path`: the definitions of one file in line order, nested, as `start-end kind signature`. Without `path`: a repo map of the source, its most-referenced definitions grouped by file (about 1500 tokens). Use the repo map first in an unfamiliar codebase, and a file outline before reading a big file. Example: {\"source\": \"my-app\", \"path\": \"src/main.rs\"}",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Source name, as shown by `sources`" },
+                    "path": { "type": "string", "description": "Relative to the source root; omit for the repo map" }
+                },
+                "required": ["source"],
                 "additionalProperties": false
             }
         },
@@ -142,6 +187,9 @@ async fn call(b: &impl Backend, params: Value) -> RpcResult {
         "search" => search(b, args).await,
         "read" => read(b, args).await,
         "sources" => sources(b).await,
+        "symbol" => symbol(b, args).await,
+        "references" => references(b, args).await,
+        "outline" => outline(b, args).await,
         other => return Err((INVALID_PARAMS, format!("unknown tool: {other}"))),
     };
     // Tool failures go to the model as results so it can correct itself.
@@ -174,6 +222,8 @@ struct SearchArgs {
     #[serde(default)]
     include_tests: bool,
     limit: Option<u64>,
+    #[serde(default)]
+    expand: bool,
 }
 
 async fn search(b: &impl Backend, args: Value) -> Result<String, String> {
@@ -197,6 +247,7 @@ async fn search(b: &impl Backend, args: Value) -> Result<String, String> {
         },
         include_tests: a.include_tests,
         limit: a.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize,
+        expand: a.expand,
     };
     let files = b.search(&p).await?;
     if !files.is_empty() {
@@ -272,11 +323,175 @@ async fn sources(b: &impl Backend) -> Result<String, String> {
         .join("\n"))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SymbolArgs {
+    name: String,
+    source: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefsArgs {
+    name: String,
+    source: Option<String>,
+    limit: Option<u64>,
+}
+
+fn check_name(tool: &str, name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 200 || name.contains(char::is_whitespace) {
+        return Err(format!("{tool}: name must be one identifier"));
+    }
+    Ok(())
+}
+
+async fn symbol(b: &impl Backend, args: Value) -> Result<String, String> {
+    let a: SymbolArgs = parse("symbol", args)?;
+    check_name("symbol", &a.name)?;
+    let limit = DEFAULT_LIMIT as usize;
+    let mut hits = b.symbol(&a.name, a.source.as_deref(), limit + 1).await?;
+    let more = hits.len() > limit;
+    hits.truncate(limit);
+    if hits.is_empty() {
+        return Ok(format!(
+            "No definition named {:?}. Try `search` (it also matches text and comments).",
+            a.name
+        ));
+    }
+    let mut out = if hits[0].fuzzy {
+        format!(
+            "No exact definition of {:?}; similar names (fuzzy):\n\n",
+            a.name
+        )
+    } else {
+        String::new()
+    };
+    for h in &hits {
+        let s = &h.symbol;
+        out += &format!(
+            "[{}] {}:{}-{} {} {}",
+            h.source, h.path, s.start_line, s.end_line, s.kind, s.name
+        );
+        if let Some(p) = &s.parent {
+            out += &format!(" (in {p})");
+        }
+        out += &format!("\n{}\n", s.signature);
+        if let Some(d) = &s.doc {
+            out += &format!("doc: {d}\n");
+        }
+        out += "\n";
+    }
+    if more {
+        out += &format!(
+            "[more than {limit} definitions; pass `source`, or `outline` the file you expect]"
+        );
+    }
+    out.truncate(out.trim_end().len());
+    Ok(out)
+}
+
+async fn references(b: &impl Backend, args: Value) -> Result<String, String> {
+    let a: RefsArgs = parse("references", args)?;
+    check_name("references", &a.name)?;
+    let limit = a.limit.unwrap_or(DEFAULT_REFS).clamp(1, MAX_REFS) as usize;
+    let mut refs = b
+        .references(&a.name, a.source.as_deref(), limit + 1)
+        .await?;
+    if refs.is_empty() {
+        return Ok(format!("No references to {:?}.", a.name));
+    }
+    let more = refs.len() > limit;
+    refs.truncate(limit);
+    let mut out = format!(
+        "{}{} references to {} (confidence: name-match; same-named symbols are not told apart)",
+        if more { "First " } else { "" },
+        refs.len(),
+        a.name
+    );
+    let mut last: Option<(&str, &str)> = None;
+    for r in &refs {
+        if last != Some((&r.source, &r.path)) {
+            out += &format!("\n[{}] {}", r.source, r.path);
+            last = Some((&r.source, &r.path));
+        }
+        out += &format!("\n  {}: {}", r.line, r.ctx);
+    }
+    if more {
+        out += &format!("\n[more; pass a higher limit (max {MAX_REFS}) or a source]");
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutlineArgs {
+    source: String,
+    path: Option<String>,
+}
+
+async fn outline(b: &impl Backend, args: Value) -> Result<String, String> {
+    let a: OutlineArgs = parse("outline", args)?;
+    let Some(path) = a.path else {
+        let map = b.repo_map(&a.source, MAP_TOKENS).await?;
+        return Ok(if map.is_empty() {
+            format!("No definitions indexed in {}.", a.source)
+        } else {
+            format!(
+                "[{}] repo map (most-referenced definitions)\n{}",
+                a.source,
+                map.trim_end()
+            )
+        });
+    };
+    let syms = b.outline(&a.source, &path).await?;
+    if syms.is_empty() {
+        return Ok(format!("[{}] {path}: no definitions found", a.source));
+    }
+    Ok(format!("[{}] {path}\n{}", a.source, format_outline(&syms)))
+}
+
+/// One line per symbol, indented by how many earlier symbols' ranges enclose it.
+fn format_outline(syms: &[Symbol]) -> String {
+    let mut open: Vec<u32> = Vec::new();
+    let mut lines = Vec::new();
+    for s in syms {
+        while open.last().is_some_and(|&end| end < s.start_line) {
+            open.pop();
+        }
+        let mut l = format!(
+            "{}{}-{} {} {}",
+            "  ".repeat(open.len()),
+            s.start_line,
+            s.end_line,
+            s.kind,
+            s.signature
+        );
+        if let (true, Some(p)) = (open.is_empty(), &s.parent) {
+            l += &format!(" (in {p})");
+        }
+        lines.push(l);
+        open.push(s.end_line);
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::SourceInfo;
+    use crate::ports::{RefHit, SourceInfo, SymbolHit};
     use crate::rank::Hit;
+
+    fn sym(name: &str, parent: Option<&str>, start: u32, end: u32) -> Symbol {
+        Symbol {
+            name: name.into(),
+            kind: "function".into(),
+            parent: parent.map(Into::into),
+            signature: format!("fn {name}() {{"),
+            start_line: start,
+            end_line: end,
+            doc: (name == "parse_args").then(|| "Parses args.".into()),
+        }
+    }
 
     struct Fake {
         indexed: bool,
@@ -297,7 +512,11 @@ mod tests {
                     loc: "src/a.rs:3-5".into(),
                     symbol: Some("parse_args".into()),
                     score: 1.0,
-                    snippet: format!("fn parse_args() {{}} // limit={}\n", p.limit),
+                    snippet: format!(
+                        "fn parse_args() {{}} // limit={}{}\n",
+                        p.limit,
+                        if p.expand { " expand" } else { "" }
+                    ),
                 }],
             }])
         }
@@ -324,6 +543,60 @@ mod tests {
                 root: "/r/app".into(),
                 indexed: self.indexed.then_some((1, 2)),
             }])
+        }
+        async fn symbol(
+            &self,
+            name: &str,
+            _source: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<SymbolHit>, String> {
+            Ok(match name {
+                "parse_args" | "parse" => vec![SymbolHit {
+                    source: "app".into(),
+                    path: "src/a.rs".into(),
+                    symbol: sym("parse_args", Some("Cli"), 3, 5),
+                    fuzzy: name == "parse",
+                }],
+                "many" => (0..limit as u32)
+                    .map(|i| SymbolHit {
+                        source: "app".into(),
+                        path: format!("f{i}.rs"),
+                        symbol: sym("many", None, 1, 2),
+                        fuzzy: false,
+                    })
+                    .collect(),
+                _ => vec![],
+            })
+        }
+        async fn references(
+            &self,
+            _name: &str,
+            _source: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<RefHit>, String> {
+            Ok([("src/a.rs", 9), ("src/a.rs", 12), ("src/b.rs", 1)]
+                .into_iter()
+                .take(limit)
+                .map(|(p, line)| RefHit {
+                    source: "app".into(),
+                    path: p.into(),
+                    line,
+                    ctx: format!("call{line}()"),
+                })
+                .collect())
+        }
+        async fn outline(&self, _source: &str, path: &str) -> Result<Vec<Symbol>, String> {
+            match path {
+                "src/a.rs" => Ok(vec![
+                    sym("Cli", None, 1, 10),
+                    sym("parse_args", Some("Cli"), 3, 5),
+                    sym("main", None, 12, 14),
+                ]),
+                _ => Err(format!("app: {path} is not indexed")),
+            }
+        }
+        async fn repo_map(&self, _source: &str, budget: usize) -> Result<String, String> {
+            Ok(format!("src/a.rs\n  fn main() {budget}\n"))
         }
         fn caps(&self) -> Caps {
             Caps {
@@ -391,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_has_the_three_tools() {
+    fn tools_list_has_every_tool() {
         let r = rpc(req("tools/list", json!({})));
         let names: Vec<&str> = r["result"]["tools"]
             .as_array()
@@ -399,7 +672,17 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["search", "read", "sources"]);
+        assert_eq!(
+            names,
+            [
+                "search",
+                "read",
+                "symbol",
+                "references",
+                "outline",
+                "sources"
+            ]
+        );
         for t in r["result"]["tools"].as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object");
             assert!(t["description"].as_str().unwrap().contains("Example"));
@@ -443,6 +726,8 @@ mod tests {
         );
         let (text, _) = call_tool(&b, "search", json!({ "query": "x" }));
         assert!(text.ends_with("limit=10"), "{text}");
+        let (text, _) = call_tool(&b, "search", json!({ "query": "x", "expand": true }));
+        assert!(text.ends_with("limit=10 expand"), "{text}");
     }
 
     #[test]
@@ -502,5 +787,56 @@ mod tests {
         assert!(!err && text.contains("hoard index"), "{text}");
         let (text, _) = call_tool(&b, "sources", Value::Null);
         assert_eq!(text, "app (code) /r/app: not indexed");
+    }
+
+    #[test]
+    fn symbol_references_outline_format() {
+        let b = Fake { indexed: true };
+        let (t, err) = call_tool(&b, "symbol", json!({ "name": "parse_args" }));
+        assert!(!err);
+        assert_eq!(
+            t,
+            "[app] src/a.rs:3-5 function parse_args (in Cli)\nfn parse_args() {\ndoc: Parses args."
+        );
+        let (t, _) = call_tool(&b, "symbol", json!({ "name": "parse" }));
+        assert!(t.starts_with("No exact definition of \"parse\"; similar names (fuzzy):\n\n[app]"));
+        let (t, _) = call_tool(&b, "symbol", json!({ "name": "nope" }));
+        assert!(t.starts_with("No definition named \"nope\""), "{t}");
+        let (t, err) = call_tool(&b, "symbol", json!({ "name": "a b" }));
+        assert!(err && t.contains("one identifier"), "{t}");
+        let (t, _) = call_tool(&b, "symbol", json!({ "name": "many" }));
+        assert!(
+            t.ends_with("the file you expect]") && t.contains("f9.rs") && !t.contains("f10.rs"),
+            "{t}"
+        );
+
+        let (t, _) = call_tool(&b, "references", json!({ "name": "x" }));
+        assert_eq!(
+            t,
+            "3 references to x (confidence: name-match; same-named symbols are not told apart)\n[app] src/a.rs\n  9: call9()\n  12: call12()\n[app] src/b.rs\n  1: call1()"
+        );
+        let (t, _) = call_tool(&b, "references", json!({ "name": "x", "limit": 2 }));
+        assert!(
+            t.starts_with("First 2 references") && t.ends_with("or a source]"),
+            "{t}"
+        );
+        assert!(!t.contains("b.rs"), "{t}");
+
+        let (t, _) = call_tool(
+            &b,
+            "outline",
+            json!({ "source": "app", "path": "src/a.rs" }),
+        );
+        assert_eq!(
+            t,
+            "[app] src/a.rs\n1-10 function fn Cli() {\n  3-5 function fn parse_args() {\n12-14 function fn main() {"
+        );
+        let (t, err) = call_tool(&b, "outline", json!({ "source": "app", "path": "x" }));
+        assert!(err && t.contains("not indexed"), "{t}");
+        let (t, _) = call_tool(&b, "outline", json!({ "source": "app" }));
+        assert_eq!(
+            t,
+            "[app] repo map (most-referenced definitions)\nsrc/a.rs\n  fn main() 1500"
+        );
     }
 }

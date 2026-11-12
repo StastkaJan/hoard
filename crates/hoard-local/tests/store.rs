@@ -272,7 +272,7 @@ fn on_disk_open_twice_and_migrations_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 #[test]
@@ -292,6 +292,8 @@ fn migration_2_reindexes_existing_rows_with_stemming() {
     .unwrap();
     drop(v1);
     let mut s = Store::open(&path).unwrap();
+    // Migration 3 forgets hashes so the next `hoard index` extracts symbols for old files.
+    assert_eq!(s.file_hashes("a").unwrap()["p.rs"], "");
     // Old row, stemmed: `parse` matches `parsing`.
     assert_eq!(paths(&s, &["parse"], &Filter::default()), ["a:p.rs"]);
     // Triggers still keep the index in step.

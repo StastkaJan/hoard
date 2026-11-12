@@ -24,7 +24,9 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 blake3 = "1"
 serde_json = "1"
 pollster = "1"
+fastembed = { version = "7.7.0", default-features = false, features = ["onnx", "ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"] }
+ureq = { version = "3.5.1", features = ["json"] }
+sqlite-vec = "0.1"
 
 [dev-dependencies]
-sqlite-vec = "0.1"
 tempfile = "3"

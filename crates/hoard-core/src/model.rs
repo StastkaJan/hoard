@@ -69,3 +69,28 @@ pub struct Chunk {
 
 /// Store row id of a chunk (SQLite rowid locally, D1 id on the Worker).
 pub type ChunkId = i64;
+
+/// A definition found by a tree-sitter tag query. Lines 1-based inclusive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Symbol {
+    pub name: String,
+    /// `function`, `method`, `class`, `struct`, `enum`, `trait`, `interface`, `type`, `module`, …
+    pub kind: String,
+    /// Enclosing class/impl/trait/module name.
+    pub parent: Option<String>,
+    /// First line of the definition, trimmed.
+    pub signature: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    /// Leading doc comment (or Python docstring), trimmed.
+    pub doc: Option<String>,
+}
+
+/// A name-match reference (call site, `new X`, impl, …); not type-resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ref {
+    pub name: String,
+    pub line: u32,
+    /// The referencing line, trimmed.
+    pub ctx: String,
+}

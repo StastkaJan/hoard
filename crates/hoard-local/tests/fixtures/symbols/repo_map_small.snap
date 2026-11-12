@@ -1,0 +1,7 @@
+inventory.py
+  class Item:
+  def add(self, item):
+lexer.rs
+  pub fn new(input: &'a str) -> Self {
+users.ts
+  export interface User {

@@ -165,6 +165,21 @@ pub fn shape(scored: &[Scored], limit: usize, token_budget: usize) -> Vec<FileHi
     files
 }
 
+/// `expand`: `top` (best first) then each context chunk not already in it, once, with score 0
+/// so it reads as context rather than a match. Pass the result to `shape` with its full length.
+pub fn with_context(top: &[Scored], context: Vec<Candidate>) -> Vec<Scored> {
+    let mut out = top.to_vec();
+    for c in context {
+        if out.iter().all(|s| s.candidate.id != c.id) {
+            out.push(Scored {
+                candidate: c,
+                score: 0.0,
+            });
+        }
+    }
+    out
+}
+
 fn start_line(loc: &str) -> u32 {
     loc.rsplit_once(':')
         .and_then(|(_, r)| r.split('-').next()?.parse().ok())
@@ -317,6 +332,25 @@ mod tests {
         ];
         let out = shape(&mixed, 2, budget);
         assert!(out[1].hits[0].snippet.len() > budget * 4 / 2);
+    }
+
+    #[test]
+    fn context_appends_new_chunks_once() {
+        let top = vec![Scored {
+            candidate: cand(2, "a.rs", None, "hit", 1),
+            score: 1.0,
+        }];
+        let ctx = vec![
+            cand(1, "a.rs", None, "before", 1),
+            cand(2, "a.rs", None, "hit", 1),
+            cand(1, "a.rs", None, "before", 1),
+        ];
+        let out = with_context(&top, ctx);
+        let got: Vec<(ChunkId, f64)> = out.iter().map(|s| (s.candidate.id, s.score)).collect();
+        assert_eq!(got, vec![(2, 1.0), (1, 0.0)]);
+        let files = shape(&out, out.len(), DEFAULT_TOKEN_BUDGET);
+        let locs: Vec<&str> = files[0].hits.iter().map(|h| h.loc.as_str()).collect();
+        assert_eq!(locs, vec!["a.rs:10-15", "a.rs:20-25"]);
     }
 
     #[test]

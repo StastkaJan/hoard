@@ -26,8 +26,8 @@ Each step: run the tests → failing test → code → full check green → tick
 ## Milestone 2 — semantic + code intelligence
 - [ ] 2.1 `Embedder` impls: none, local ONNX, Ollama, OpenAI-compatible; model id in `meta`. (verify: fake embedder unit test; real model smoke)
 - [ ] 2.2 Vector candidates + RRF + `expand`. (verify: eval — hybrid > BM25-only and > vector-only)
-- [ ] 2.3 Symbols + refs via tree-sitter tag queries; `symbol`, `references`, `outline`. (verify: 95 % def hit rate on sample)
-- [ ] 2.4 Repo map (rank by ref count, token budget). (verify: snapshot test)
+- [x] 2.3 Symbols + refs via tree-sitter tag queries; `symbol`, `references`, `outline`. (verify: 95 % def hit rate on sample)
+- [x] 2.4 Repo map (rank by ref count, token budget). (verify: snapshot test)
 - [ ] 2.5 Watcher (debounced per-file reindex) run only by the holder of the OS file lock on `~/.hoard/index.lock` (`fs4`/`fd-lock`); others write only proposal rows, lazy takeover. (verify: edit → searchable < 5 s; two `hoard mcp` processes → one watcher; kill the holder → the other takes over on next request)
 - [ ] 2.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
 

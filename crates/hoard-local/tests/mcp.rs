@@ -113,9 +113,16 @@ fn initialize_list_search_read() {
                 "read",
                 json!({ "source": "app", "path": r"src\lib.rs", "end": 1 }),
             ),
+            call(10, "symbol", json!({ "name": "parse_args" })),
+            call(
+                11,
+                "outline",
+                json!({ "source": "app", "path": "src/lib.rs" }),
+            ),
+            call(12, "outline", json!({ "source": "app" })),
         ],
     );
-    assert_eq!(r.len(), 9, "notification got a reply: {r:?}");
+    assert_eq!(r.len(), 12, "notification got a reply: {r:?}");
     assert_eq!(r[0]["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(r[0]["result"]["serverInfo"]["name"], "hoard");
     let tools: Vec<&str> = r[1]["result"]["tools"]
@@ -124,7 +131,17 @@ fn initialize_list_search_read() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools, ["search", "read", "sources"]);
+    assert_eq!(
+        tools,
+        [
+            "search",
+            "read",
+            "symbol",
+            "references",
+            "outline",
+            "sources"
+        ]
+    );
 
     let (t, err) = text(&r[2]);
     assert!(!err, "{t}");
@@ -159,4 +176,31 @@ fn initialize_list_search_read() {
         let (t, err) = text(&r[8]);
         assert!(!err && t == "/// Parses the command line.\n", "{t}");
     }
+
+    assert_eq!(
+        text(&r[9]),
+        (
+            "[app] src/lib.rs:2-4 function parse_args
+pub fn parse_args(raw: &str) -> Vec<String> {
+doc: Parses the command line.",
+            false
+        )
+    );
+    assert_eq!(
+        text(&r[10]),
+        (
+            "[app] src/lib.rs
+2-4 function pub fn parse_args(raw: &str) -> Vec<String> {",
+            false
+        )
+    );
+    let (t, err) = text(&r[11]);
+    assert!(
+        !err && t.contains(
+            "
+src/lib.rs
+  pub fn parse_args("
+        ),
+        "{t}"
+    );
 }
