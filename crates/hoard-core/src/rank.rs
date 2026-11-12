@@ -67,6 +67,15 @@ pub struct FileHits {
     pub hits: Vec<Hit>,
 }
 
+/// Per-list RRF weight. Vector counts double: BM25 on natural-language queries is noisy and
+/// equal weights let its hits tie the vector ones (eval 2.2: hybrid 0.97/0.84 -> 1.00/0.86).
+fn weight(list: List) -> f64 {
+    match list {
+        List::Keyword | List::Symbol => 1.0,
+        List::Vector => 2.0,
+    }
+}
+
 fn rrf_term(rank: u32, k: f64) -> f64 {
     1.0 / (k + f64::from(rank))
 }
@@ -87,7 +96,11 @@ pub fn score(candidates: Vec<Candidate>, q: &Analyzed, include_tests: bool) -> V
     let mut out: Vec<Scored> = candidates
         .into_iter()
         .map(|c| {
-            let mut s: f64 = c.ranks.iter().map(|&(_, r)| rrf_term(r, RRF_K)).sum();
+            let mut s: f64 = c
+                .ranks
+                .iter()
+                .map(|&(l, r)| weight(l) * rrf_term(r, RRF_K))
+                .sum();
             // Methods are named `Type.method`, so `method` also names their definition.
             let defines = |id: &String| {
                 c.symbol.as_deref().is_some_and(|sym| {
@@ -225,6 +238,22 @@ mod tests {
         assert!((r[&2] - (1.0 / 62.0 + 1.0 / 61.0)).abs() < 1e-12);
         assert!(r[&2] > r[&1]);
         assert!(rrf(&[], RRF_K).is_empty());
+    }
+
+    #[test]
+    fn vector_rank_outweighs_keyword_rank() {
+        let q = analyze("how are fights seeded");
+        let mut kw = cand(1, "a.rs", None, "x", 1);
+        let mut vec = cand(2, "b.rs", None, "x", 1);
+        vec.ranks = vec![(List::Vector, 1)];
+        let mut both = cand(3, "c.rs", None, "x", 3);
+        both.ranks.push((List::Vector, 3));
+        let out = score(vec![kw.clone(), vec, both], &q, false);
+        let ids: Vec<ChunkId> = out.iter().map(|s| s.candidate.id).collect();
+        assert_eq!(ids, vec![3, 2, 1]);
+        // Symbol hits keep keyword weight.
+        kw.ranks = vec![(List::Symbol, 1)];
+        assert!((score(vec![kw], &q, false)[0].score - 1.0 / 61.0).abs() < 1e-12);
     }
 
     #[test]

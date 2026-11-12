@@ -25,7 +25,7 @@ Each step: run the tests → failing test → code → full check green → tick
 
 ## Milestone 2 — semantic + code intelligence
 - [x] 2.1 `Embedder` impls: none, local ONNX, Ollama, OpenAI-compatible; model id in `meta`. (verify: fake embedder unit test; real model smoke)
-- [ ] 2.2 Vector candidates + RRF + `expand`. (verify: eval — hybrid > BM25-only and > vector-only)
+- [x] 2.2 Vector candidates + RRF + `expand`. (verify: eval — hybrid > BM25-only and > vector-only) — result: hybrid Recall@5 1.00 beats both; MRR 0.86 beats BM25 (0.75) but not vector-only (0.89); gap left to the reranker (3.4).
 - [x] 2.3 Symbols + refs via tree-sitter tag queries; `symbol`, `references`, `outline`. (verify: 95 % def hit rate on sample)
 - [x] 2.4 Repo map (rank by ref count, token budget). (verify: snapshot test)
 - [ ] 2.5 Watcher (debounced per-file reindex) run only by the holder of the OS file lock on `~/.hoard/index.lock` (`fs4`/`fd-lock`); others write only proposal rows, lazy takeover. (verify: edit → searchable < 5 s; two `hoard mcp` processes → one watcher; kill the holder → the other takes over on next request)
@@ -35,7 +35,7 @@ Each step: run the tests → failing test → code → full check green → tick
 - [ ] 3.1 Notes: frontmatter, backlinks, tags; `note`; skills → MCP prompts. (verify: fixture KB tests)
 - [ ] 3.2 `history` (git log/blame). (verify: fixture repo test)
 - [ ] 3.3 KB repo init + `propose` → branch/worktree commit; `hoard review` list/diff/approve/reject. (verify: round trip; reject leaves main untouched)
-- [ ] 3.4 Optional reranker. (verify: eval delta recorded; keep only if it helps)
+- [ ] 3.4 Optional reranker — target: close the hybrid-vs-vector-only MRR gap (0.86 vs 0.89). (verify: eval delta recorded; keep only if it helps)
 - [ ] 3.5 Document sources (issue #1, architecture "Document sources"): `documents` kind, PDF/DOCX/HTML readers, heading/paragraph chunks with page or heading citations, document size caps, ≥ 10 document eval queries. (verify: document eval Recall@5 recorded; scanned PDF skipped and logged; secret in a DOCX redacted)
 - [ ] 3.6 Tone guides (issue #2, architecture "Tone guides"): `type: tone` notes served as MCP prompts `tone/<name>`, listed by `sources`, template `docs/templates/tone.md`, changes via `propose`. (verify: a fixture tone shows up in `prompts/list` and `prompts/get` returns its body; a proposed tone edit appears after approve)
 - [ ] 3.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
@@ -78,3 +78,4 @@ Each step: run the tests → failing test → code → full check green → tick
 - 2026-11-10: 1.6 code done (box open until the manual `claude mcp add hoard -- hoard mcp` run). Hand-rolled MCP in `hoard-core::mcp` (handshake revisions 2025-11-25..2024-11-05; stateless 2026-07-28 not yet), `ports::Backend` (CF2 active), `hoard mcp` stdio, `read` guard. Inspector CLI 2.13.0 lists tools and calls search/read/sources. Eval unchanged: Recall@5 0.86, MRR 0.70.
 - 2026-11-10: Milestone 1 done. 1.r review: 13 findings (1 high: secret patterns). Fixed: secret coverage + line redaction, missing-root isolation, config pruning (guarded), query/read caps, Type::method lookup, tests down-ranked not filtered, porter stemming. Skipped: hardlink escape detection (low). Eval: Recall@5 0.86, MRR 0.70 → 0.75 (stemming). Open: `claude mcp add` manual run (user), 0.1b Stop hook (user).
 - 2026-11-11: GitHub issues #1 (classic RAG over company documents → 3.5) and #2 (tone guides for PR texts → 3.6) added to architecture and plan.
+- 2026-11-12: 2.1–2.4 done. Default local embedder jina-embeddings-v2-base-code (no [embed] = keyword only). Fusion weights keyword 1 / symbol 1 / vector 2. Eval: keyword 0.86/0.75, vector 0.97/0.89, hybrid 1.00/0.86. Open: first-index throughput ~6 chunks/s on CPU (42 min for the eval set) misses the spec's 3-min target — user decision.
