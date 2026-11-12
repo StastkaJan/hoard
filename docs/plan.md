@@ -24,7 +24,7 @@ Each step: run the tests → failing test → code → full check green → tick
 - [x] 1.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
 
 ## Milestone 2 — semantic + code intelligence
-- [ ] 2.1 `Embedder` impls: none, local ONNX, Ollama, OpenAI-compatible; model id in `meta`. (verify: fake embedder unit test; real model smoke)
+- [x] 2.1 `Embedder` impls: none, local ONNX, Ollama, OpenAI-compatible; model id in `meta`. (verify: fake embedder unit test; real model smoke)
 - [ ] 2.2 Vector candidates + RRF + `expand`. (verify: eval — hybrid > BM25-only and > vector-only)
 - [x] 2.3 Symbols + refs via tree-sitter tag queries; `symbol`, `references`, `outline`. (verify: 95 % def hit rate on sample)
 - [x] 2.4 Repo map (rank by ref count, token budget). (verify: snapshot test)

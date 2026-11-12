@@ -9,8 +9,9 @@ use hoard_core::ports::Embedder;
 
 use crate::config;
 
-/// `provider = "local"` without `model`: picked by eval (docs/plan.md 2.2).
-pub const DEFAULT_LOCAL_MODEL: &str = "Xenova/bge-small-en-v1.5";
+/// `provider = "local"` without `model`: best hybrid eval in plan 2.2 (vs bge-small-en-v1.5),
+/// at ~4x the indexing cost; set `model = "BGESmallENV15"` for speed.
+pub const DEFAULT_LOCAL_MODEL: &str = "jinaai/jina-embeddings-v2-base-code";
 /// Chunks per request when `batch` is not set.
 pub const DEFAULT_BATCH: usize = 32;
 
