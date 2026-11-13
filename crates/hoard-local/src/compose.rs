@@ -576,6 +576,14 @@ impl Backend for Services {
         })
     }
 
+    async fn proposals(&self) -> Result<Vec<Proposal>, String> {
+        Services::proposals(self)
+    }
+
+    async fn proposal_diff(&self, id: &str) -> Result<(Proposal, String), String> {
+        Services::proposal_diff(self, id)
+    }
+
     fn set_client(&self, name: &str) {
         *self.client.borrow_mut() = Some(name.to_string());
     }

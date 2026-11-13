@@ -20,10 +20,10 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 
-const DEFAULT_LIMIT: u64 = 10;
-const MAX_LIMIT: u64 = 20;
+pub(crate) const DEFAULT_LIMIT: u64 = 10;
+pub(crate) const MAX_LIMIT: u64 = 20;
 /// Longer queries are refused before analysis; no real question needs more.
-const MAX_QUERY_BYTES: usize = 1024;
+pub(crate) const MAX_QUERY_BYTES: usize = 1024;
 /// An un-ranged `read` returns at most this many lines, so one call cannot flood the context.
 const READ_LINES: usize = 400;
 const DEFAULT_REFS: u64 = 50;
@@ -1057,6 +1057,15 @@ mod tests {
                 applied: p.source == "auto",
                 held: None,
             })
+        }
+        async fn proposals(&self) -> Result<Vec<crate::model::Proposal>, String> {
+            Ok(Vec::new())
+        }
+        async fn proposal_diff(
+            &self,
+            id: &str,
+        ) -> Result<(crate::model::Proposal, String), String> {
+            Err(format!("no proposal {id}"))
         }
         fn set_client(&self, name: &str) {
             *self.client.borrow_mut() = Some(name.into());

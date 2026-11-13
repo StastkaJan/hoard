@@ -68,6 +68,12 @@ enum Command {
     },
     /// Serve MCP over stdio (for agents: `claude mcp add hoard -- hoard mcp`)
     Mcp,
+    /// Serve MCP over HTTP and the JSON API on 127.0.0.1 (token in $HOARD_HOME/token)
+    Serve {
+        /// 0 picks a free port
+        #[arg(long, default_value_t = 7777)]
+        port: u16,
+    },
     /// Review agent proposals (default: list the open ones)
     Review {
         #[command(subcommand)]
@@ -135,6 +141,8 @@ fn main() -> ExitCode {
         Command::Mcp => hoard_local::git::ensure_kb(&config::hoard_home())
             .and_then(|()| Services::local())
             .and_then(|svc| hoard_local::surfaces::mcp_stdio::run(&svc)),
+        Command::Serve { port } => hoard_local::git::ensure_kb(&config::hoard_home())
+            .and_then(|()| hoard_local::surfaces::http::serve(port)),
         Command::Review { action } => Services::local().and_then(|svc| review(svc, action)),
         Command::Eval { file, mode } => run_eval(
             &file,

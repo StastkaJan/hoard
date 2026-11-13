@@ -1,6 +1,6 @@
 //! What a host must provide to the shared surfaces (MCP now; web API later).
 
-use crate::model::{Note, SourceKind, Symbol};
+use crate::model::{Note, Proposal, SourceKind, Symbol};
 use crate::rank::FileHits;
 
 /// What the host can do; tools are listed from this, never from "which host is this".
@@ -160,6 +160,10 @@ pub trait Backend {
     ) -> Result<History, String>;
     /// Holds `p` aside for human review (or commits it, on `auto_approve` sources).
     async fn propose(&self, p: &ProposeParams) -> Result<Proposed, String>;
+    /// Open and conflicting proposals, oldest first.
+    async fn proposals(&self) -> Result<Vec<Proposal>, String>;
+    /// A proposal and its unified diff against the default branch.
+    async fn proposal_diff(&self, id: &str) -> Result<(Proposal, String), String>;
     /// `clientInfo.name` from MCP `initialize`: the author of later proposals.
     fn set_client(&self, name: &str);
     fn caps(&self) -> Caps;

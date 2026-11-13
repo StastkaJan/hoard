@@ -47,7 +47,7 @@ crates/
     git.rs               log/blame; KB proposals (plumbing commit on a temp index, branch, merge) — shells out to `git`
     guard.rs             realpath + prefix check against source roots
     remote.rs            push/pull client (HTTPS, admin token); works against any remote
-    surfaces/            cli.rs (clap), mcp_stdio.rs, http.rs (axum: /mcp, /api, /; `--public` adds /sync/* + public_host check)
+    surfaces/            cli.rs (clap), mcp_stdio.rs, http.rs (tiny_http, blocking worker pool, one `Services` per worker: /mcp, /api, /; `--public` adds /sync/* + public_host check)
   hoard-worker/          cdylib, workers-rs — the only Cloudflare-specific crate; delete it to drop Cloudflare
     lib.rs               router: /mcp, /api/*, /sync/*, / (static UI from core)
     d1.rs                impl core::Index over D1 (FTS5) + Vectorize
@@ -120,7 +120,7 @@ Agents that write PR texts (press releases, announcements, social posts, newslet
 
 ## Host traps
 Cloudflare items below are contained in `hoard-worker` unless tagged with a CF id (see `portability.md`).
-- (CF2) Workers futures are `!Send`: `core::ports` traits carry no `Send` bound. Local code relies on its concrete types being `Send`; if axum rejects a handler, run MCP/HTTP on a current-thread runtime with a `LocalSet`.
+- (CF2) Workers futures are `!Send`: `core::ports` traits carry no `Send` bound. Local code never needs a `Send` future: `hoard serve` is a blocking `tiny_http` server whose few worker threads each own a `Services` (it is `!Sync`: RefCells, one SQLite connection) and drive handlers with `pollster` — no async runtime.
 - Worker bundle limit is 64 MiB uncompressed (checked 2026-11-10); the check script prints the size. Keep heavy crates (tree-sitter, rusqlite, ort) out of `hoard-core` anyway: startup time grows with size.
 - workers-rs has D1 and Workers AI bindings but no Vectorize binding: call it through a small `wasm-bindgen` extern (`query`, `upsert`, `deleteByIds`).
 - Vectorize `topK` is ≤ 100 without metadata/values, ≤ 50 with them: query ids only, hydrate chunks from D1. Metadata indexes must exist before vectors are inserted, or those vectors are not filterable.
