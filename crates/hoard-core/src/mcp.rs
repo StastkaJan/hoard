@@ -620,8 +620,12 @@ async fn propose(b: &impl Backend, args: Value) -> Result<String, String> {
             p.source, p.path, r.id
         )
     } else {
+        let held = r
+            .held
+            .map(|why| format!(" was not auto-applied ({why}) and"))
+            .unwrap_or_default();
         format!(
-            "Proposal {} for [{}] {} is waiting for human review (`hoard review show {}`). Nothing on the main branch or in search changes until it is approved.",
+            "Proposal {} for [{}] {}{held} is waiting for human review (`hoard review show {}`). Nothing on the main branch or in search changes until it is approved.",
             r.id, p.source, p.path, r.id
         )
     })
@@ -1051,6 +1055,7 @@ mod tests {
                     p.content.is_some()
                 ),
                 applied: p.source == "auto",
+                held: None,
             })
         }
         fn set_client(&self, name: &str) {

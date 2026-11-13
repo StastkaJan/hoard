@@ -45,6 +45,20 @@ pub fn proposal_path(path: &str) -> Result<String, String> {
         {
             return refuse("want a normalised relative path (no ., .., .git, :, ~)");
         }
+        // Windows device names, whatever the extension (`nul.md`, `COM1.x.md`).
+        let dev = seg.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let numbered = |p: &str| {
+            dev.strip_prefix(p)
+                .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+        };
+        if matches!(
+            dev.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || numbered("COM")
+            || numbered("LPT")
+        {
+            return refuse("Windows device name");
+        }
     }
     if crate::secrets::is_secret_path(&p) {
         return refuse("secret path");
@@ -211,12 +225,34 @@ pub fn prompts(notes: &[NoteHit]) -> Vec<Prompt> {
     for h in notes {
         let n = &h.note;
         let named = n.meta.get("name").and_then(Value::as_str).map(str::trim);
-        let base = match (named, n.kind.as_str()) {
-            (Some(s), _) if !s.is_empty() => s,
-            (_, "skill") if h.path == "SKILL.md" || h.path.ends_with("/SKILL.md") => {
-                h.path.rsplit('/').nth(1).unwrap_or(h.source.as_str())
+        let valid = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+        };
+        let base = match named {
+            Some(s) if valid(s) => s.to_string(),
+            _ => {
+                let fallback = match n.kind.as_str() {
+                    "skill" if h.path == "SKILL.md" || h.path.ends_with("/SKILL.md") => {
+                        h.path.rsplit('/').nth(1).unwrap_or(h.source.as_str())
+                    }
+                    _ => stem(&h.path),
+                };
+                let s: String = fallback
+                    .chars()
+                    .map(|c| {
+                        if valid(c.encode_utf8(&mut [0; 4])) {
+                            c
+                        } else {
+                            '-'
+                        }
+                    })
+                    .take(64)
+                    .collect();
+                if s.is_empty() { "prompt".into() } else { s }
             }
-            _ => stem(&h.path),
         };
         let (name, description) = match n.kind.as_str() {
             "skill" => (base.to_string(), String::new()),
@@ -228,11 +264,12 @@ pub fn prompts(notes: &[NoteHit]) -> Vec<Prompt> {
             && !out.iter().any(|p| p.source == h.source && p.default);
         out.push(Prompt {
             name,
-            description: n
-                .meta
-                .get("description")
-                .and_then(Value::as_str)
-                .map_or(description, |d| d.trim().to_string()),
+            description: one_line(
+                n.meta
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&description),
+            ),
             source: h.source.clone(),
             path: h.path.clone(),
             kind: n.kind.clone(),
@@ -257,6 +294,20 @@ pub fn prompts(notes: &[NoteHit]) -> Vec<Prompt> {
         first
     });
     out
+}
+
+/// `s` with control characters dropped, whitespace collapsed, at most 300 chars.
+fn one_line(s: &str) -> String {
+    let s: String = s
+        .chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .collect();
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(300)
+        .collect()
 }
 
 #[cfg(test)]
@@ -296,6 +347,62 @@ mod tests {
         ] {
             assert!(proposal_path(bad).is_err(), "{bad:?} accepted");
         }
+    }
+
+    #[test]
+    fn proposal_paths_refuse_windows_device_names() {
+        for bad in [
+            "con.md",
+            "a/NUL.md",
+            "Aux.x.md",
+            "prn/x.md",
+            "com1.md",
+            "LPT9.md",
+            "conin$.md",
+            "CONOUT$/a.md",
+        ] {
+            let e = proposal_path(bad).unwrap_err();
+            assert!(e.contains("device name"), "{bad:?}: {e}");
+        }
+        for good in [
+            "console.md",
+            "com10.md",
+            "a/nulls.md",
+            "comx.md",
+            "auxiliary/a.md",
+        ] {
+            assert!(proposal_path(good).is_ok(), "{good:?} refused");
+        }
+    }
+
+    #[test]
+    fn prompt_names_and_descriptions_are_sanitised() {
+        let notes = [
+            hit(
+                "kb",
+                "skills/my skill/SKILL.md",
+                "---\nname: \"evil\\nname\\u001b[31m\"\ndescription: \"line\\n\\n  two\\u001b[0m\\tend\"\n---\n",
+            ),
+            hit(
+                "kb",
+                "tones/t.md",
+                &format!("---\ntype: tone\nname: {}\n---\n", "x".repeat(65)),
+            ),
+            hit(
+                "kb",
+                "ok/SKILL.md",
+                &format!(
+                    "---\nname: a.b_c/d-1\ndescription: {}\n---\n",
+                    "y".repeat(400)
+                ),
+            ),
+        ];
+        let p = prompts(&notes);
+        assert_eq!(p[0].name, "my-skill");
+        assert_eq!(p[0].description, "line two[0m end");
+        assert_eq!(p[1].name, "tone/t");
+        assert_eq!(p[2].name, "a.b_c/d-1");
+        assert_eq!(p[2].description.chars().count(), 300);
     }
 
     #[test]

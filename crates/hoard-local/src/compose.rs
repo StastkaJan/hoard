@@ -1,7 +1,7 @@
 //! Composition root: config + store built once; surfaces get `&Services` and never name `store::`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
@@ -42,6 +42,8 @@ pub struct Services {
     indexer: RefCell<Option<(JoinHandle<()>, Arc<AtomicBool>)>>,
     /// MCP `clientInfo.name`: the git author of this session's proposals.
     client: RefCell<Option<String>>,
+    /// (source, path, byte hash) of documents whose extraction failed: not retried while unchanged.
+    failed: HashSet<(String, String, String)>,
 }
 
 /// What one `index` run did to one source.
@@ -109,6 +111,7 @@ impl Services {
             batch: embed::DEFAULT_BATCH,
             indexer: RefCell::new(None),
             client: RefCell::new(None),
+            failed: HashSet::new(),
         })
     }
 
@@ -257,11 +260,19 @@ impl Services {
                     known.remove(path);
                     continue;
                 }
+                let failed_key = doc_hash
+                    .clone()
+                    .map(|h| (src.name.clone(), path.clone(), h));
+                if failed_key.as_ref().is_some_and(|k| self.failed.contains(k)) {
+                    skipped += 1;
+                    continue;
+                }
                 let text = match ingest::read::text(lang, &bytes) {
                     Ok(t) => t,
                     Err(why) => {
                         eprintln!("skip ({why}): {path}");
                         skipped += 1;
+                        self.failed.extend(failed_key);
                         // Not a passing read error: drop the old version from the index.
                         if known.remove(path).is_some() {
                             db(self.store.delete_file(&src.name, path))?;
@@ -546,7 +557,7 @@ impl Backend for Services {
             reason: &p.reason,
             author: &author,
         };
-        let status = git::propose(src, &config::hoard_home().join("worktrees"), &draft)?;
+        let (status, held) = git::propose(src, &config::hoard_home().join("tmp"), &draft)?;
         let row = Proposal {
             id: id.clone(),
             source: src.name.clone(),
@@ -561,6 +572,7 @@ impl Backend for Services {
         Ok(Proposed {
             id,
             applied: status == "applied",
+            held,
         })
     }
 
@@ -612,14 +624,14 @@ impl Services {
         let (p, src) = self.pending(id)?;
         match git::merge(Path::new(&src.root), &p.id)? {
             git::Merged::Conflict(why) => {
-                db(self.store.set_proposal_status(&p.id, "conflict"))?;
+                self.decide(&p.id, "conflict")?;
                 Err(format!(
                     "conflict: kept branch proposal/{} (status conflict); resolve it there and approve again.\n{why}",
                     p.id
                 ))
             }
             git::Merged::Done => {
-                db(self.store.set_proposal_status(&p.id, "approved"))?;
+                self.decide(&p.id, "approved")?;
                 let Some(_lock) = indexer::try_lock()? else {
                     return Ok(format!(
                         "approved {}: merged into [{}] {}; the running indexer picks it up",
@@ -635,11 +647,18 @@ impl Services {
         }
     }
 
-    /// Deletes the proposal branch; the row stays as `rejected`.
+    /// Deletes the proposal branch (if still there); the row stays as `rejected`.
     pub fn reject(&self, id: &str) -> Result<(), String> {
         let (p, src) = self.pending(id)?;
         git::delete_branch(Path::new(&src.root), &p.id)?;
-        db(self.store.set_proposal_status(&p.id, "rejected"))
+        self.decide(&p.id, "rejected")
+    }
+
+    fn decide(&self, id: &str, status: &str) -> Result<(), String> {
+        match db(self.store.set_proposal_status(id, status))? {
+            true => Ok(()),
+            false => Err(format!("proposal {id} was decided meanwhile")),
+        }
     }
 }
 
@@ -752,5 +771,41 @@ fn candidate(h: &KeywordHit) -> Candidate {
         end_line: h.end_line,
         content: h.content.clone(),
         ranks: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::read::DOC_READS;
+
+    #[test]
+    fn a_failing_document_is_not_re_extracted_while_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("broken.pdf"), b"%PDF-1.5 not really").unwrap();
+        let src = Source {
+            name: "docs".into(),
+            root: root.to_str().unwrap().into(),
+            kind: SourceKind::Knowledge,
+            writable: false,
+            auto_approve: false,
+            push: false,
+        };
+        let mut svc = Services::open(vec![src], &dir.path().join("h.db")).unwrap();
+        let reads = || DOC_READS.with(|n| n.get());
+        let r = svc.index(None).unwrap().remove(0).unwrap();
+        assert_eq!((r.skipped, reads()), (1, 1));
+        let r = svc.index(None).unwrap().remove(0).unwrap();
+        assert_eq!(
+            (r.skipped, reads()),
+            (1, 1),
+            "re-extracted an unchanged failure"
+        );
+        // Changed bytes are tried again.
+        std::fs::write(root.join("broken.pdf"), b"%PDF-1.5 still not").unwrap();
+        svc.index(None).unwrap();
+        assert_eq!(reads(), 2);
     }
 }

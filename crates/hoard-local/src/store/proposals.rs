@@ -57,12 +57,15 @@ impl Store {
             .optional()
     }
 
-    pub fn set_proposal_status(&self, id: &str, status: &str) -> Result<()> {
+    /// Moves a pending (`open` or `conflict`) proposal to `status`; false if none was pending,
+    /// so of two concurrent decisions only the first lands.
+    pub fn set_proposal_status(&self, id: &str, status: &str) -> Result<bool> {
         self.db
             .execute(
-                "UPDATE proposal SET status = ?2, decided_at = unixepoch() WHERE id = ?1",
+                "UPDATE proposal SET status = ?2, decided_at = unixepoch()
+                 WHERE id = ?1 AND status IN ('open', 'conflict')",
                 [id, status],
             )
-            .map(drop)
+            .map(|n| n > 0)
     }
 }

@@ -192,11 +192,11 @@ fn propose_review_approve_reject_round_trip() {
     let branches = git(&kb, &["branch", "--format=%(refname:short)"]);
     assert_eq!(branches.lines().count(), 3, "{branches}");
     assert!(
-        std::fs::read_dir(home.join("worktrees"))
+        std::fs::read_dir(home.join("tmp"))
             .unwrap()
             .next()
             .is_none(),
-        "worktree left behind"
+        "temporary index left behind"
     );
 
     let list = ok(home, &["review"]);
@@ -420,4 +420,315 @@ fn history_log_and_blame() {
 /// File text with `\r\n` as `\n` (git may check out CRLF, e.g. `core.autocrlf` on Windows).
 fn read(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap().replace("\r\n", "\n")
+}
+
+/// `home` with `notes` (a repo on main holding `note.md`) registered as a writable source.
+fn writable(home: &Path, notes: &Path, extra: &[&str]) {
+    repo(notes, &[("note.md", "line one\nline two\n")]);
+    let mut a = vec!["add", notes.to_str().unwrap(), "--kind", "knowledge"];
+    a.push("--writable");
+    a.extend_from_slice(extra);
+    ok(home, &a);
+}
+
+/// One `propose` call in its own session: (text, is_error).
+fn propose(home: &Path, args: Value) -> (String, bool) {
+    let r = session(home, &[init(), call(1, "propose", args)]);
+    text(&r[1])
+}
+
+fn new_note(home: &Path, source: &str, path: &str) -> String {
+    let (t, err) = propose(
+        home,
+        json!({ "source": source, "path": path, "content": "# N\n", "reason": "r" }),
+    );
+    assert!(!err, "{t}");
+    id_in(&t)
+}
+
+#[test]
+fn approve_never_touches_a_merge_the_user_started() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes");
+    writable(home, &notes, &[]);
+    let id = new_note(home, "notes", "p.md");
+    // The user is mid-merge with a conflict they have resolved but not committed.
+    git(&notes, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(notes.join("note.md"), "feature\n").unwrap();
+    git(&notes, &["commit", "-qam", "feature"]);
+    git(&notes, &["checkout", "-q", "main"]);
+    std::fs::write(notes.join("note.md"), "main\n").unwrap();
+    git(&notes, &["commit", "-qam", "main"]);
+    let o = Command::new("git")
+        .current_dir(&notes)
+        .args(["merge", "feature"])
+        .env("GIT_AUTHOR_NAME", "Ann")
+        .env("GIT_AUTHOR_EMAIL", "ann@example.com")
+        .env("GIT_COMMITTER_NAME", "Ann")
+        .env("GIT_COMMITTER_EMAIL", "ann@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("CONFLICT"),
+        "expected a conflict: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    std::fs::write(notes.join("note.md"), "resolved\n").unwrap();
+    git(&notes, &["add", "note.md"]);
+    let merge_head = git(&notes, &["rev-parse", "MERGE_HEAD"]);
+
+    let o = hoard(home, &["review", "approve", &id]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && err.contains("merge in progress"),
+        "{err}"
+    );
+    assert_eq!(git(&notes, &["rev-parse", "MERGE_HEAD"]), merge_head);
+    assert_eq!(read(&notes.join("note.md")), "resolved\n");
+    git(&notes, &["commit", "-qm", "merged"]);
+
+    // Staged changes of the user: refused too, nothing touched.
+    std::fs::write(notes.join("note.md"), "staged\n").unwrap();
+    git(&notes, &["add", "note.md"]);
+    let o = hoard(home, &["review", "approve", &id]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("staged"), "{err}");
+    assert_eq!(git(&notes, &["diff", "--cached", "--name-only"]), "note.md");
+    assert!(ok(home, &["review"]).contains(&id));
+}
+
+#[test]
+fn patch_that_renames_copies_deletes_or_changes_mode_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes");
+    writable(home, &notes, &[]);
+    for (path, patch) in [
+        (
+            "x.md",
+            "diff --git a/note.md b/x.md\nsimilarity index 100%\nrename from note.md\nrename to x.md\n",
+        ),
+        (
+            "c.md",
+            "diff --git a/note.md b/c.md\nsimilarity index 100%\ncopy from note.md\ncopy to c.md\n",
+        ),
+        (
+            "note.md",
+            "diff --git a/note.md b/note.md\nold mode 100644\nnew mode 100755\n",
+        ),
+        (
+            "note.md",
+            "diff --git a/note.md b/note.md\ndeleted file mode 100644\n--- a/note.md\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-line one\n-line two\n",
+        ),
+        (
+            "l.md",
+            "diff --git a/l.md b/l.md\nnew file mode 120000\n--- /dev/null\n+++ b/l.md\n@@ -0,0 +1 @@\n+../../etc/passwd\n\\ No newline at end of file\n",
+        ),
+    ] {
+        let (t, err) = propose(
+            home,
+            json!({ "source": "notes", "path": path, "patch": patch, "reason": "r" }),
+        );
+        assert!(err && t.contains("refused patch"), "{patch}: {t}");
+    }
+    assert_eq!(
+        git(&notes, &["branch", "--format=%(refname:short)"]),
+        "main"
+    );
+    // A patch creating a new regular file is fine.
+    let add = "diff --git a/n.md b/n.md\nnew file mode 100644\n--- /dev/null\n+++ b/n.md\n@@ -0,0 +1 @@\n+new\n";
+    let (t, err) = propose(
+        home,
+        json!({ "source": "notes", "path": "n.md", "patch": add, "reason": "r" }),
+    );
+    assert!(!err, "{t}");
+    let id = id_in(&t);
+    assert_eq!(
+        git(&notes, &["show", &format!("proposal/{id}:n.md")]),
+        "new"
+    );
+}
+
+#[test]
+fn proposal_commit_shape_in_a_repo_subfolder_source() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("r");
+    repo(&repo_dir, &[("kb/a.md", "one\ntwo\n"), ("top.md", "t\n")]);
+    ok(
+        home,
+        &[
+            "add",
+            repo_dir.join("kb").to_str().unwrap(),
+            "--kind",
+            "knowledge",
+            "--writable",
+        ],
+    );
+    let (t, err) = propose(
+        home,
+        json!({ "source": "kb", "path": "n/new.md", "content": "# New\n", "reason": "Because" }),
+    );
+    assert!(!err, "{t}");
+    let id = id_in(&t);
+    let b = format!("proposal/{id}");
+    assert_eq!(
+        git(&repo_dir, &["rev-parse", &format!("{b}^")]),
+        git(&repo_dir, &["rev-parse", "main"])
+    );
+    assert_eq!(
+        git(&repo_dir, &["log", "-1", "--format=%an|%ae|%cn|%ce", &b]),
+        "test-agent|agent@hoard.invalid|hoard|hoard@localhost"
+    );
+    assert_eq!(
+        git(&repo_dir, &["log", "-1", "--format=%B", &b]),
+        format!("hoard: propose n/new.md\n\nBecause\n\nHoard-Proposal: {id}")
+    );
+    assert_eq!(
+        git(&repo_dir, &["diff", "--name-status", "main", &b]),
+        "A\tkb/n/new.md"
+    );
+    assert_eq!(
+        git(&repo_dir, &["show", &format!("{b}:kb/n/new.md")]),
+        "# New"
+    );
+    // A patch in the subfolder source, relative to its root.
+    let patch = "--- a/a.md\n+++ b/a.md\n@@ -1,2 +1,2 @@\n one\n-two\n+zwei\n";
+    let (t, err) = propose(
+        home,
+        json!({ "source": "kb", "path": "a.md", "patch": patch, "reason": "r" }),
+    );
+    assert!(!err, "{t}");
+    let b = format!("proposal/{}", id_in(&t));
+    assert_eq!(
+        git(&repo_dir, &["show", &format!("{b}:kb/a.md")]),
+        "one\nzwei"
+    );
+    assert_eq!(
+        git(&repo_dir, &["diff", "--name-status", "main", &b]),
+        "M\tkb/a.md"
+    );
+    let files: Vec<String> = tree(&repo_dir)
+        .into_iter()
+        .map(|f| f.replace('\\', "/"))
+        .collect();
+    assert_eq!(files, ["kb/a.md", "top.md"]);
+}
+
+#[test]
+fn propose_runs_no_repo_hooks() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes");
+    writable(home, &notes, &[]);
+    let marker = dir.path().join("marker");
+    let m = marker.to_str().unwrap().replace('\\', "/");
+    for hook in [
+        "pre-commit",
+        "commit-msg",
+        "post-commit",
+        "post-checkout",
+        "reference-transaction",
+    ] {
+        let p = notes.join(".git/hooks").join(hook);
+        std::fs::write(&p, format!("#!/bin/sh\necho {hook} >> '{m}'\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    // The hooks do run for the user's own git commands.
+    git(&notes, &["commit", "-q", "--allow-empty", "-m", "probe"]);
+    assert!(marker.exists(), "hooks not set up");
+    std::fs::remove_file(&marker).unwrap();
+    new_note(home, "notes", "h.md");
+    assert!(
+        !marker.exists(),
+        "propose ran hooks: {}",
+        std::fs::read_to_string(&marker).unwrap_or_default()
+    );
+}
+
+#[test]
+fn auto_approve_merge_failure_keeps_the_proposal_open() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let dir = tempfile::tempdir().unwrap();
+    let auto = dir.path().join("auto");
+    writable(home, &auto, &["--auto-approve"]);
+    git(&auto, &["checkout", "-q", "-b", "feature"]);
+    let (t, err) = propose(
+        home,
+        json!({ "source": "auto", "path": "f.md", "content": "# F\n", "reason": "r" }),
+    );
+    assert!(
+        !err && t.contains("not auto-applied") && t.contains("waiting for human review"),
+        "{t}"
+    );
+    let id = id_in(&t);
+    let list = ok(home, &["review"]);
+    assert!(list.contains(&id) && list.contains("open"), "{list}");
+    git(&auto, &["checkout", "-q", "main"]);
+    let out = ok(home, &["review", "approve", &id]);
+    assert!(out.contains("approved"), "{out}");
+    assert_eq!(read(&auto.join("f.md")), "# F\n");
+}
+
+#[test]
+fn approve_and_reject_when_the_branch_is_gone() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes");
+    writable(home, &notes, &[]);
+    let (gone, lost, merged) = (
+        new_note(home, "notes", "a.md"),
+        new_note(home, "notes", "b.md"),
+        new_note(home, "notes", "c.md"),
+    );
+    for id in [&gone, &lost] {
+        git(&notes, &["branch", "-D", &format!("proposal/{id}")]);
+    }
+    // Reject: the branch is already gone, so only the status changes.
+    ok(home, &["review", "reject", &gone]);
+    // Approve: gone and never merged, so the user is told to reject it.
+    let o = hoard(home, &["review", "approve", &lost]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("reject"), "{err}");
+    // Approve: the user merged it by hand and deleted the branch.
+    git(
+        &notes,
+        &["merge", "-q", "--no-edit", &format!("proposal/{merged}")],
+    );
+    git(&notes, &["branch", "-D", &format!("proposal/{merged}")]);
+    let out = ok(home, &["review", "approve", &merged]);
+    assert!(out.contains("approved"), "{out}");
+    let list = ok(home, &["review"]);
+    assert!(
+        list.contains(&lost) && !list.contains(&gone) && !list.contains(&merged),
+        "{list}"
+    );
+    // Proposal commits and merge commits carry the trailer.
+    let id = new_note(home, "notes", "d.md");
+    std::fs::write(notes.join("other.md"), "x\n").unwrap();
+    git(&notes, &["add", "other.md"]);
+    git(&notes, &["commit", "-qm", "diverge"]);
+    ok(home, &["review", "approve", &id]);
+    assert_eq!(
+        git(
+            &notes,
+            &[
+                "log",
+                "-1",
+                "--format=%(trailers:key=Hoard-Proposal,valueonly)"
+            ]
+        ),
+        id
+    );
 }

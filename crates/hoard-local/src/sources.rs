@@ -31,7 +31,7 @@ pub(crate) fn max_bytes(lang: Option<&str>) -> u64 {
 
 /// Indexable files under `root`, as sorted `/`-separated paths relative to it.
 /// Honours `.gitignore`, `.ignore` and git excludes (repo or not), skips default-ignored dirs,
-/// files over [`max_bytes`] (logged), binaries (NUL in the first 8 KB; documents exempt) and
+/// files over [`max_bytes`] (logged for documents), binaries (NUL in the first 8 KB; documents exempt) and
 /// secret paths. Secret lines are redacted by the indexer, on the text it indexes.
 pub fn walk(root: &Path) -> Vec<String> {
     walk_under(root, "", SourceKind::Code)
@@ -76,7 +76,10 @@ pub fn walk_under(root: &Path, rel: &str, kind: SourceKind) -> Vec<String> {
         };
         let lang = lang_in(&rel, kind);
         if meta.len() > max_bytes(lang) {
-            eprintln!("skip (too large): {rel}");
+            // Only documents are expected to be big enough to matter; other files skip quietly.
+            if is_document(lang) {
+                eprintln!("skip (too large): {rel}");
+            }
             continue;
         }
         if is_document(lang) {

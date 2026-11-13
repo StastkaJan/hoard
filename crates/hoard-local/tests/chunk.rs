@@ -1,6 +1,6 @@
 //! Golden-file tests for the chunkers. Regenerate snapshots with `HOARD_BLESS=1`.
 
-use hoard_local::ingest::{chunk_file, is_test_path, lang_of};
+use hoard_local::ingest::{chunk_text, is_test_path, lang_of};
 use std::path::Path;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chunk");
@@ -23,7 +23,7 @@ fn fixtures() -> Vec<(String, String)> {
 fn golden_snapshots() {
     let mut failed = Vec::new();
     for (name, text) in fixtures() {
-        let got: String = chunk_file(&name, &text)
+        let got: String = chunk_text(lang_of(&name), &text)
             .iter()
             .map(|c| {
                 format!(
@@ -60,7 +60,7 @@ fn chunks_cover_every_non_blank_line_exactly_once() {
     for (name, text) in fixtures() {
         let lines: Vec<&str> = text.lines().collect();
         let mut seen = vec![0u32; lines.len()];
-        for (i, c) in chunk_file(&name, &text).iter().enumerate() {
+        for (i, c) in chunk_text(lang_of(&name), &text).iter().enumerate() {
             assert_eq!(c.ord as usize, i, "{name}: ord");
             let (s, e) = (c.start_line as usize, c.end_line as usize);
             assert!(
@@ -92,7 +92,7 @@ fn chunks_cover_every_non_blank_line_exactly_once() {
 #[test]
 fn continuation_parts_start_with_the_signature() {
     let text = std::fs::read_to_string(Path::new(FIXTURES).join("lexer.rs")).unwrap();
-    let parts: Vec<_> = chunk_file("lexer.rs", &text)
+    let parts: Vec<_> = chunk_text(lang_of("lexer.rs"), &text)
         .into_iter()
         .filter(|c| c.symbol.as_deref() == Some("keyword"))
         .collect();
@@ -105,8 +105,8 @@ fn continuation_parts_start_with_the_signature() {
 #[test]
 fn empty_and_blank_files_have_no_chunks() {
     for path in ["a.rs", "a.md", "a.txt", "a.py"] {
-        assert!(chunk_file(path, "").is_empty());
-        assert!(chunk_file(path, "\n  \n\n").is_empty());
+        assert!(chunk_text(lang_of(path), "").is_empty());
+        assert!(chunk_text(lang_of(path), "\n  \n\n").is_empty());
     }
 }
 

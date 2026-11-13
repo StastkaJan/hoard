@@ -6,7 +6,7 @@ pub mod symbols;
 
 use hoard_core::model::SourceKind;
 
-pub use chunk::{chunk_file, chunk_text};
+pub use chunk::chunk_text;
 
 /// Language id by file extension; `None` means unknown (line-window chunking).
 pub fn lang_of(path: &str) -> Option<&'static str> {

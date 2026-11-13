@@ -40,11 +40,11 @@ crates/
     compose.rs           composition root: builds every service once from config
     config.rs            ~/.hoard/config.toml, sources registry
     ingest/              walker (ignore crate) → secret filter → hasher → chunker → embedder → store; watcher (notify)
-      chunk/             treesitter.rs, markdown.rs, lines.rs (plain functions, dispatch by language in chunk_file)
+      chunk/             treesitter.rs, markdown.rs, lines.rs (plain functions, dispatch by language in chunk_text)
       symbols.rs         tree-sitter tag queries → defs/refs; repo map ranking
     embed/               local ONNX, ollama, openai-compatible, none  (impl core::Embedder)
     store/               rusqlite (bundled, FTS5) + sqlite-vec; schema, migrations (impl core::Index)
-    git.rs               log/blame; KB proposals (branch, worktree, commit, merge) — shells out to `git`
+    git.rs               log/blame; KB proposals (plumbing commit on a temp index, branch, merge) — shells out to `git`
     guard.rs             realpath + prefix check against source roots
     remote.rs            push/pull client (HTTPS, admin token); works against any remote
     surfaces/            cli.rs (clap), mcp_stdio.rs, http.rs (axum: /mcp, /api, /; `--public` adds /sync/* + public_host check)
@@ -96,7 +96,7 @@ Vectorize ids: first 32 hex chars of `blake3(source/path#ord)` (ids are length-l
 - **Index (local)** — `git ls-files` when a repo, else walk with ignore rules → skip secret paths, binaries, files > 1 MB → redact secret lines → hash compare → chunk + symbols → batch embed → one transaction per file.
 - **Watch** — `notify` per source, 1 s debounce, same per-file path.
 - **One indexer per machine** — every client session spawns its own `hoard mcp`, so several processes share one DB. The process holding an OS-level file lock (std `File::try_lock`, not a PID file, so a crashed holder releases it on every OS) on `~/.hoard/index.lock` is the indexer: it runs the watcher, background indexing and all index writes. Others open the DB read-write but write only proposal rows (short `BEGIN IMMEDIATE` transaction, `busy_timeout`); index writes, including reindex after an approve, happen only in the holder, which picks up approved merges through its watcher. Non-holders try the lock lazily on each request, so if the indexer exits the next active process takes over. With no indexer running, `search` returns keyword hits with `partial: true` and a hint to run `hoard index`.
-- **Propose (owner host)** — for sources whose root is on this host's disk (Local, or a Server's own sources): guard path inside the KB → branch `proposal/<ulid>` from main in a worktree → write → commit (author = MCP client name) → `proposal` row. Approve = merge to main + reindex. Reject = delete branch.
+- **Propose (owner host)** — for sources whose root is on this host's disk (Local, or a Server's own sources): guard path inside the KB → branch `proposal/<ulid>` from main built with plumbing on a temporary index (no checkout, no hooks or filters) → commit (author = MCP client name, `Hoard-Proposal: <id>` trailer) → `proposal` row. Approve = merge to main + reindex. Reject = delete branch.
 - **Push** — per source: `POST /sync/manifest {source, [(path, hash)]}` → remote answers `{need: [path], delete: [path]}` → client sends `POST /sync/files` in batches (`batch_files`, default 50 — CF5) `{file, content, chunks, symbols, refs, note}` → `core::sync` applies it through `Index` + `Embedder`. Idempotent on `(source, path, hash)`; safe to re-run after a failure.
   - Server adapter: one SQLite transaction per batch, local embedder.
   - Worker adapter: one D1 `batch()` per request (counts as one query against the per-invocation limit; one row per statement because of the 100-bound-parameter cap), Workers AI in a few calls, one Vectorize upsert (≤ 1000), then delete stale vector ids.

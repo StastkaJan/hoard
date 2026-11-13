@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use hoard_core::model::{File, Source, SourceKind};
-use hoard_local::ingest::{chunk_file, lang_of, symbols};
+use hoard_local::ingest::{chunk_text, lang_of, symbols};
 use hoard_local::store::Store;
 
 const INPUTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chunk");
@@ -62,8 +62,14 @@ fn indexed() -> Store {
             hash: "h".into(),
             is_test: false,
         };
-        s.replace_file_with(&file, &chunk_file(&name, &text), &defs, &refs, None)
-            .unwrap();
+        s.replace_file_with(
+            &file,
+            &chunk_text(lang_of(&name), &text),
+            &defs,
+            &refs,
+            None,
+        )
+        .unwrap();
     }
     s
 }

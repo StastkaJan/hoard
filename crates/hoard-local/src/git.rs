@@ -1,5 +1,5 @@
-//! git by shelling out (ADR 0003): `history` (log, blame) and proposals (branch, worktree,
-//! commit, merge). User input never becomes a git option: paths go after `--` with literal
+//! git by shelling out (ADR 0003): `history` (log, blame) and proposals (plumbing commits on
+//! branches, merge). User input never becomes a git option: paths go after `--` with literal
 //! pathspecs, and the only refs are our own (`proposal/<ulid>`) or read from git.
 
 use std::io::Write;
@@ -306,10 +306,16 @@ pub struct Draft<'a> {
     pub author: &'a str,
 }
 
-/// Commits `d` on a new branch `proposal/<id>` from the default branch, in a temporary
-/// worktree under `worktrees`, leaving the default branch and working tree untouched.
-/// `auto_approve` sources then merge it at once. Returns the status to record.
-pub fn propose(src: &Source, worktrees: &Path, d: &Draft) -> Result<&'static str, String> {
+/// Commits `d` on a new branch `proposal/<id>` from the default branch with plumbing and a
+/// temporary index under `tmp`: no checkout, no worktree, no hooks, no filters, so the
+/// user's branch and working tree are never touched. `auto_approve` sources then merge it
+/// at once. Returns the status to record and, when an `auto_approve` proposal was left for
+/// review, why.
+pub fn propose(
+    src: &Source,
+    tmp: &Path,
+    d: &Draft,
+) -> Result<(&'static str, Option<String>), String> {
     let root = Path::new(&src.root);
     if !src.writable {
         return Err(format!(
@@ -323,63 +329,96 @@ pub fn propose(src: &Source, worktrees: &Path, d: &Draft) -> Result<&'static str
             src.name
         ));
     }
+    // The checkout the proposal will be merged into must not lead `rel` outside the root.
     guard::write_target(root, d.rel)?;
-    // Source roots may be a folder inside the repo; the worktree is the whole repo.
-    let prefix = git(root, &["rev-parse", "--show-prefix"])?
-        .trim()
-        .to_string();
+    // Source roots may be a folder inside the repo; plumbing runs at the top.
+    let top = git(root, &["rev-parse", "--show-toplevel"])?;
+    let prefix = git(root, &["rev-parse", "--show-prefix"])?;
     let base = default_branch(root)?;
-    let branch = format!("proposal/{}", d.id);
-    std::fs::create_dir_all(worktrees).map_err(|e| format!("{}: {e}", worktrees.display()))?;
-    let wt = worktrees.join(d.id);
-    let wt_s = wt.to_str().ok_or("worktree path is not UTF-8")?;
-    git(root, &["worktree", "add", "-q", "-b", &branch, wt_s, &base])?;
-    let made = commit_draft(&wt, &format!("{prefix}{}", d.rel), &prefix, d);
-    if let Err(e) = git(root, &["worktree", "remove", "--force", wt_s]) {
-        eprintln!("propose: {e}");
-    }
-    if let Err(e) = made {
-        let _ = git(root, &["branch", "-D", &branch]);
-        return Err(e);
-    }
+    std::fs::create_dir_all(tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let index = tmp.join(format!("index-{}", d.id));
+    let made = commit_draft(
+        Path::new(top.trim()),
+        &index,
+        &tmp.join("no-hooks"),
+        &base,
+        prefix.trim(),
+        d,
+    );
+    let _ = std::fs::remove_file(&index);
+    made?;
     if !src.auto_approve {
-        return Ok("open");
+        return Ok(("open", None));
     }
-    Ok(match merge(root, d.id)? {
-        Merged::Done => "applied",
-        Merged::Conflict(why) => {
-            eprintln!("propose: auto_approve merge failed, kept as conflict: {why}");
-            "conflict"
-        }
+    Ok(match merge(root, d.id) {
+        Ok(Merged::Done) => ("applied", None),
+        Ok(Merged::Conflict(why)) => ("conflict", Some(format!("merge conflict: {why}"))),
+        Err(why) => ("open", Some(why)),
     })
 }
 
-/// Writes or patches `repo_rel` in the worktree `wt`, checks it, commits it.
-fn commit_draft(wt: &Path, repo_rel: &str, prefix: &str, d: &Draft) -> Result<(), String> {
-    // The worktree is a fresh checkout: re-check, symlinks there are the branch's own.
-    let file = guard::write_target(wt, repo_rel)?;
+/// Builds the proposal commit for `<prefix><rel>` (the source root is `prefix` below the repo
+/// top `top`) on `base` in the temporary `index`, checks the resulting file, and creates
+/// `proposal/<id>`.
+fn commit_draft(
+    top: &Path,
+    index: &Path,
+    no_hooks: &Path,
+    base: &str,
+    prefix: &str,
+    d: &Draft,
+) -> Result<(), String> {
+    let repo_rel = &format!("{prefix}{}", d.rel);
+    let utf8 = |p: &Path| {
+        p.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("propose: {} is not UTF-8", p.display()))
+    };
+    let (index, no_hooks) = (utf8(index)?, utf8(no_hooks)?);
+    // Env config ranks like `-c`: an empty hooks dir (no reference-transaction etc.), no fsmonitor.
+    let env = [
+        ("GIT_INDEX_FILE", index.as_str()),
+        ("GIT_CONFIG_COUNT", "2"),
+        ("GIT_CONFIG_KEY_0", "core.hooksPath"),
+        ("GIT_CONFIG_VALUE_0", no_hooks.as_str()),
+        ("GIT_CONFIG_KEY_1", "core.fsmonitor"),
+        ("GIT_CONFIG_VALUE_1", "false"),
+    ];
+    let g = |args: &[&str], stdin: Option<&str>| {
+        run(top, args, &env, stdin).map(|o| o.trim().to_string())
+    };
+    let parent = g(
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{base}^{{commit}}"),
+        ],
+        None,
+    )?;
+    g(&["read-tree", &parent], None)?;
     if let Some(c) = d.content {
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("propose: {e}"))?;
-        }
-        std::fs::write(&file, c).map_err(|e| format!("propose: {e}"))?;
+        let blob = g(&["hash-object", "-w", "--no-filters", "--stdin"], Some(c))?;
+        let info = format!("100644,{blob},{repo_rel}");
+        g(&["update-index", "--add", "--cacheinfo", &info], None)
+            .map_err(|e| format!("propose: {e}"))?;
     }
     if let Some(p) = d.patch {
         let dir = format!("--directory={prefix}");
-        let with = |extra: &[&str]| {
+        let apply = |extra: &[&str]| {
             let mut a = vec!["apply"];
             a.extend_from_slice(extra);
             if !prefix.is_empty() {
                 a.push(&dir);
             }
             a.push("-");
-            run(wt, &a, &[], Some(p))
+            run(top, &a, &env, Some(p)).map_err(|e| format!("propose: patch: {e}"))
         };
-        let touched = with(&["--numstat"]).map_err(|e| format!("propose: patch: {e}"))?;
-        let paths: Vec<&str> = touched
+        let numstat = apply(&["--numstat"])?;
+        let rows: Vec<Vec<&str>> = numstat
             .lines()
-            .filter_map(|l| l.splitn(3, '\t').nth(2))
+            .map(|l| l.splitn(3, '\t').collect())
             .collect();
+        let paths: Vec<&str> = rows.iter().filter_map(|r| r.get(2).copied()).collect();
         if paths.is_empty() || paths.iter().any(|p| *p != repo_rel) {
             return Err(format!(
                 "propose: refused patch: it must change {} only (touches {})",
@@ -387,10 +426,29 @@ fn commit_draft(wt: &Path, repo_rel: &str, prefix: &str, d: &Draft) -> Result<()
                 paths.join(", ")
             ));
         }
-        with(&["--check"]).map_err(|e| format!("propose: patch does not apply: {e}"))?;
-        with(&[]).map_err(|e| format!("propose: patch: {e}"))?;
+        let summary = apply(&["--summary"])?;
+        let summary = summary.trim();
+        if rows.iter().any(|r| r[0] == "-")
+            || !(summary.is_empty() || summary == format!("create mode 100644 {repo_rel}"))
+        {
+            return Err(format!(
+                "propose: refused patch: it may only edit or create {} as a text file (no rename, copy, delete, mode change, symlink or binary): {summary}",
+                d.rel
+            ));
+        }
+        apply(&["--cached"]).map_err(|e| format!("propose: patch does not apply: {e}"))?;
     }
-    let text = std::fs::read_to_string(&file).map_err(|e| format!("propose: {e}"))?;
+    // What the branch will hold: a regular file within the size cap and with no secrets.
+    let staged = g(&["ls-files", "-s", "--", repo_rel], None)?;
+    let mut f = staged.split([' ', '\t']);
+    let (mode, blob) = (f.next().unwrap_or(""), f.next().unwrap_or(""));
+    if !matches!(mode, "100644" | "100755") {
+        return Err(format!(
+            "propose: refused: {} would not be a regular file",
+            d.rel
+        ));
+    }
+    let text = g(&["cat-file", "blob", blob], None)?;
     if text.len() > MAX_PROPOSAL_BYTES {
         return Err(format!(
             "propose: refused: larger than {} KB",
@@ -400,23 +458,31 @@ fn commit_draft(wt: &Path, repo_rel: &str, prefix: &str, d: &Draft) -> Result<()
     if let Some(line) = redact(&text).1.first() {
         return Err(format!("propose: refused: line {line} looks like a secret"));
     }
-    git(wt, &["add", "--", repo_rel])?;
-    if git(wt, &["diff", "--cached", "--name-only"])?
-        .trim()
-        .is_empty()
-    {
+    let tree = g(&["write-tree"], None)?;
+    if tree == g(&["rev-parse", &format!("{parent}^{{tree}}")], None)? {
         return Err(format!("propose: no change to {}", d.rel));
     }
     let msg = format!(
-        "hoard: propose {}\n\n{}\n\nHoard-Proposal: {}",
+        "hoard: propose {}\n\n{}\n\nHoard-Proposal: {}\n",
         d.rel, d.reason, d.id
     );
-    run(
-        wt,
-        &["commit", "-q", "-m", &msg],
+    let author = [
+        ("GIT_AUTHOR_NAME", d.author),
+        ("GIT_AUTHOR_EMAIL", AGENT_EMAIL),
+    ];
+    let commit = run(
+        top,
+        &["commit-tree", &tree, "-p", &parent],
+        &[&env[..], &author[..]].concat(),
+        Some(&msg),
+    )?;
+    // Create-only: an existing branch of that name is never moved.
+    g(
         &[
-            ("GIT_AUTHOR_NAME", d.author),
-            ("GIT_AUTHOR_EMAIL", AGENT_EMAIL),
+            "update-ref",
+            &format!("refs/heads/proposal/{}", d.id),
+            commit.trim(),
+            "",
         ],
         None,
     )?;
@@ -435,10 +501,62 @@ pub enum Merged {
     Conflict(String),
 }
 
+fn branch_exists(root: &Path, id: &str) -> bool {
+    let r = format!("refs/heads/proposal/{id}");
+    git(root, &["rev-parse", "-q", "--verify", &r]).is_ok()
+}
+
+/// Why `root`'s checkout is not Hoard's to merge into: a merge, cherry-pick, revert or rebase
+/// the user started, or staged changes.
+fn busy(root: &Path) -> Option<String> {
+    for (head, what) in [
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ] {
+        if git(root, &["rev-parse", "-q", "--verify", head]).is_ok() {
+            return Some(format!("a {what} in progress ({head})"));
+        }
+    }
+    for dir in ["rebase-merge", "rebase-apply"] {
+        if git(root, &["rev-parse", "--git-path", dir]).is_ok_and(|p| root.join(p.trim()).exists())
+        {
+            return Some(format!("a rebase in progress ({dir})"));
+        }
+    }
+    git(root, &["diff", "--cached", "--quiet"])
+        .is_err()
+        .then(|| "staged changes in the index".into())
+}
+
 /// Merges `proposal/<id>` into the default branch (fast-forward if possible), which must be
-/// checked out in `root`; on conflict aborts the merge. Deletes the branch once merged.
+/// checked out in `root` with nothing in progress and nothing staged; on conflict aborts the
+/// merge (only ever one it started). Deletes the branch once merged. A branch already gone
+/// counts as merged if the default branch has a commit with its `Hoard-Proposal:` trailer.
 pub fn merge(root: &Path, id: &str) -> Result<Merged, String> {
     let base = default_branch(root)?;
+    let branch = format!("proposal/{id}");
+    if !branch_exists(root, id) {
+        let grep = format!("--grep=Hoard-Proposal: {id}");
+        let found = git(
+            root,
+            &[
+                "log",
+                "-n1",
+                "-F",
+                &grep,
+                "--format=%H",
+                &format!("refs/heads/{base}"),
+            ],
+        )?;
+        if !found.trim().is_empty() {
+            return Ok(Merged::Done);
+        }
+        return Err(format!(
+            "{}: branch {branch} is gone and {base} has no commit with `Hoard-Proposal: {id}`; reject it with `hoard review reject {id}`",
+            root.display()
+        ));
+    }
     let head = git(root, &["symbolic-ref", "-q", "--short", "HEAD"]).unwrap_or_default();
     if head.trim() != base {
         return Err(format!(
@@ -447,19 +565,11 @@ pub fn merge(root: &Path, id: &str) -> Result<Merged, String> {
             head.trim()
         ));
     }
-    let branch = format!("proposal/{id}");
-    if git(
-        root,
-        &[
-            "rev-parse",
-            "-q",
-            "--verify",
-            &format!("refs/heads/{branch}"),
-        ],
-    )
-    .is_err()
-    {
-        return Err(format!("{}: no branch {branch}", root.display()));
+    if let Some(why) = busy(root) {
+        return Err(format!(
+            "{}: {why}; finish it or clean it up, then approve again (Hoard leaves it alone)",
+            root.display()
+        ));
     }
     // A merge commit needs an author; fall back to Hoard where git has no identity.
     let env: &[(&str, &str)] = if git(root, &["var", "GIT_AUTHOR_IDENT"]).is_ok() {
@@ -478,6 +588,7 @@ pub fn merge(root: &Path, id: &str) -> Result<Merged, String> {
             delete_branch(root, id)?;
             Ok(Merged::Done)
         }
+        // `busy` saw no MERGE_HEAD before, so this merge is ours to abort.
         Err(e) if git(root, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() => {
             git(root, &["merge", "--abort"])?;
             Ok(Merged::Conflict(e))
@@ -486,7 +597,11 @@ pub fn merge(root: &Path, id: &str) -> Result<Merged, String> {
     }
 }
 
+/// Deletes `proposal/<id>`; a branch already gone is fine.
 pub fn delete_branch(root: &Path, id: &str) -> Result<(), String> {
+    if !branch_exists(root, id) {
+        return Ok(());
+    }
     git(root, &["branch", "-D", &format!("proposal/{id}")]).map(drop)
 }
 

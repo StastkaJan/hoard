@@ -28,12 +28,7 @@ struct Span {
     sig: Option<usize>,
 }
 
-/// Chunks of one file; `ord` from 0, lines 1-based inclusive.
-pub fn chunk_file(path: &str, text: &str) -> Vec<Chunk> {
-    chunk_text(super::lang_of(path), text)
-}
-
-/// [`chunk_file`] for an explicit lang (as from [`super::lang_in`]).
+/// Chunks of one file of `lang` ([`super::lang_in`]); `ord` from 0, lines 1-based inclusive.
 pub fn chunk_text(lang: Option<&str>, text: &str) -> Vec<Chunk> {
     let lines: Vec<&str> = text.lines().collect();
     let spans = match lang {

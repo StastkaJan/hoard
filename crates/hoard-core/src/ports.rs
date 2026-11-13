@@ -103,6 +103,8 @@ pub struct Proposed {
     pub id: String,
     /// Committed straight to the default branch (`auto_approve` source).
     pub applied: bool,
+    /// Why an `auto_approve` proposal was left for human review instead.
+    pub held: Option<String>,
 }
 
 // cf-adapt(CF2): no Send bound because Workers futures are !Send. Remove: add `+ Send` to the futures (`-> impl Future<Output = ..> + Send`) and use the multi-thread runtime.

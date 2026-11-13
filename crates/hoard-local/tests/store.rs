@@ -325,3 +325,25 @@ fn many_connections_opening_a_fresh_db_at_once_all_succeed() {
         }
     }
 }
+
+#[test]
+fn proposal_status_changes_once_from_open_or_conflict() {
+    let s = Store::open_in_memory().unwrap();
+    let src = source("kb", SourceKind::Knowledge);
+    let p = |id: &str| hoard_core::model::Proposal {
+        id: id.into(),
+        source: "kb".into(),
+        path: "a.md".into(),
+        reason: "r".into(),
+        author: "a".into(),
+        status: "open".into(),
+        created_at: 0,
+    };
+    s.insert_proposal(&src, &p("A")).unwrap();
+    assert!(s.set_proposal_status("A", "conflict").unwrap());
+    assert!(s.set_proposal_status("A", "approved").unwrap());
+    // A second decision (two `hoard review approve` at once) changes nothing.
+    assert!(!s.set_proposal_status("A", "rejected").unwrap());
+    assert_eq!(s.proposal("A").unwrap().unwrap().status, "approved");
+    assert!(!s.set_proposal_status("missing", "approved").unwrap());
+}

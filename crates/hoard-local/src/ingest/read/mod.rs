@@ -13,6 +13,12 @@ pub const MAX_DOC_BYTES: u64 = 50 * 1024 * 1024;
 /// Extracted text over this is skipped, not truncated.
 pub const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// Document extractions on this thread (tests count re-reads).
+    pub static DOC_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// True for the document langs of [`super::lang_in`]: PDF, DOCX and (knowledge only) HTML.
 pub fn is_document(lang: Option<&str>) -> bool {
     matches!(lang, Some("pdf" | "docx" | "html"))
@@ -21,6 +27,10 @@ pub fn is_document(lang: Option<&str>) -> bool {
 /// Text of a file of `lang` ([`super::lang_in`]); `Err` is the skip reason (`no text`,
 /// `unreadable`, `too large`).
 pub fn text(lang: Option<&str>, bytes: &[u8]) -> Result<String, &'static str> {
+    #[cfg(test)]
+    if is_document(lang) {
+        DOC_READS.with(|n| n.set(n.get() + 1));
+    }
     // Parsers of untrusted binaries may panic; that is an unreadable file, not a crash.
     let got = catch_unwind(AssertUnwindSafe(|| match lang {
         Some("pdf") => pdf::text(bytes),

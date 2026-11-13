@@ -263,21 +263,30 @@ mod tests {
         #[cfg(unix)]
         let made = std::os::unix::fs::symlink(&f.base, root.join("out"))
             .and_then(|()| std::os::unix::fs::symlink(f.base.join("gone"), root.join("dang")));
+        // Junctions need no privilege, so this runs on any Windows.
         #[cfg(windows)]
-        let made = std::os::windows::fs::symlink_dir(&f.base, root.join("out")).and_then(|()| {
-            std::os::windows::fs::symlink_file(f.base.join("gone.md"), root.join("dang.md"))
-        });
+        let made = [("out", f.base.clone()), ("dang", f.base.join("gone"))]
+            .iter()
+            .try_for_each(|(name, to)| {
+                let o = std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .arg(root.join(name))
+                    .arg(to)
+                    .output()?;
+                match o.status.success() {
+                    true => Ok(()),
+                    false => Err(std::io::Error::other(
+                        String::from_utf8_lossy(&o.stderr).into_owned(),
+                    )),
+                }
+            });
         if let Err(e) = made {
             eprintln!("skip symlink part: cannot create symlinks here ({e})");
             return;
         }
         let e = write_target(root, "out/new/n.md").unwrap_err();
         assert!(e.contains("outside the source root"), "{e}");
-        #[cfg(unix)]
-        let dang = "dang/n.md";
-        #[cfg(windows)]
-        let dang = "dang.md";
-        let e = write_target(root, dang).unwrap_err();
+        let e = write_target(root, "dang/n.md").unwrap_err();
         assert!(e.contains("dangling"), "{e}");
     }
 

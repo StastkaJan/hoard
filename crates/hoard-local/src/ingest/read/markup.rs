@@ -100,9 +100,11 @@ pub(super) fn decode(s: &str) -> String {
     while let Some(k) = rest.find('&') {
         out.push_str(&rest[..k]);
         rest = &rest[k..];
-        let ent = rest[1..]
-            .find(';')
-            .filter(|&e| e <= 10)
+        // Entities are short: look for `;` in the next 11 bytes only, so `&&&...` stays linear.
+        let ent = rest.as_bytes()[1..]
+            .iter()
+            .take(11)
+            .position(|&b| b == b';')
             .map(|e| &rest[1..=e]);
         let ch = ent.and_then(|e| match e {
             "amp" => Some('&'),
@@ -238,5 +240,14 @@ mod tests {
         );
         assert_eq!(attr(" a=1 b=2", "b").as_deref(), Some("2"));
         assert_eq!(decode("&#x41;&#66;&bogus; & x"), "AB&bogus; & x");
+        assert_eq!(decode("&verylongname;&amp;"), "&verylongname;&");
+    }
+
+    #[test]
+    fn decode_is_linear_in_ampersands() {
+        let s = "&".repeat(1 << 20);
+        let t = std::time::Instant::now();
+        assert_eq!(decode(&s), s);
+        assert!(t.elapsed().as_secs_f64() < 2.0, "{:?}", t.elapsed());
     }
 }
