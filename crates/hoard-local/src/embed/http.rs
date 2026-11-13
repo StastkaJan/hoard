@@ -6,6 +6,32 @@ use std::time::Duration;
 use hoard_core::ports::Embedder;
 use serde_json::{Value, json};
 
+/// A search waits at most this long for its query vector (and a load for its probe).
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// A batch of documents may take a while on a slow server.
+const DOCUMENTS_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Whether a key may be sent to `url`: https, or a loopback host (a local proxy).
+fn key_safe(url: &str) -> bool {
+    let url = url.to_ascii_lowercase();
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Userinfo (`user@host`) would let `http://localhost@evil` pass a prefix check.
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Api {
     Ollama,
@@ -31,7 +57,6 @@ impl Http {
         };
         let agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(3)))
-            .timeout_global(Some(Duration::from_secs(120)))
             .build()
             .into();
         Self {
@@ -53,9 +78,14 @@ impl Http {
         model: &str,
         key_env: Option<String>,
     ) -> Result<Self, String> {
+        if key_env.is_some() && !key_safe(url) {
+            return Err(format!(
+                "[embed] api_key_env needs an https url (or a loopback host), got {url}"
+            ));
+        }
         let mut h = Self::new(api, url, model, key_env);
         h.dim = h
-            .post(&["dimension probe".into()])?
+            .post(&["dimension probe".into()], QUERY_TIMEOUT)?
             .pop()
             .map_or(0, |v| v.len());
         if h.dim == 0 {
@@ -104,9 +134,14 @@ impl Http {
         }
     }
 
-    fn post(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, String> {
+    fn post(&self, inputs: &[String], timeout: Duration) -> Result<Vec<Vec<f32>>, String> {
         let (url, body) = self.request(inputs);
-        let mut req = self.agent.post(&url);
+        let mut req = self
+            .agent
+            .post(&url)
+            .config()
+            .timeout_global(Some(timeout))
+            .build();
         if let Some(var) = &self.key_env {
             let key =
                 std::env::var(var).map_err(|_| format!("{}: env var {var} is not set", self.id))?;
@@ -133,10 +168,10 @@ impl Embedder for Http {
             .iter()
             .map(|t| format!("{}{t}", self.prefix.1))
             .collect();
-        self.post(&texts)
+        self.post(&texts, DOCUMENTS_TIMEOUT)
     }
     async fn embed_query(&self, text: &str) -> Result<Vec<f32>, String> {
-        self.post(&[format!("{}{text}", self.prefix.0)])?
+        self.post(&[format!("{}{text}", self.prefix.0)], QUERY_TIMEOUT)?
             .pop()
             .ok_or_else(|| format!("{}: no vector", self.id))
     }
@@ -199,8 +234,34 @@ mod tests {
             "m",
             Some("HOARD_TEST_UNSET_KEY_VAR".into()),
         );
-        let e = h.post(&["x".into()]).unwrap_err();
+        let e = h.post(&["x".into()], QUERY_TIMEOUT).unwrap_err();
         assert!(e.contains("HOARD_TEST_UNSET_KEY_VAR is not set"), "{e}");
+    }
+
+    #[test]
+    fn api_key_only_over_https_or_loopback() {
+        for ok in [
+            "https://api.openai.com",
+            "HTTPS://h/v1",
+            "http://localhost:8080",
+            "http://127.0.0.1",
+            "http://[::1]:9000/x",
+        ] {
+            assert!(key_safe(ok), "{ok}");
+        }
+        for bad in [
+            "http://api.example.com",
+            "http://localhost.evil.com",
+            "http://localhost@evil.com",
+            "http://127.0.0.1.nip.io",
+            "ftp://localhost",
+        ] {
+            assert!(!key_safe(bad), "{bad}");
+        }
+        let e = Http::connect(Api::OpenAi, "http://api.example.com", "m", Some("K".into()))
+            .err()
+            .unwrap();
+        assert!(e.contains("api_key_env needs an https url"), "{e}");
     }
 
     #[test]

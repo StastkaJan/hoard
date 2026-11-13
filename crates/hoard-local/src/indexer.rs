@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -35,47 +35,44 @@ pub fn try_lock() -> Result<Option<File>, String> {
     }
 }
 
+/// Above this many changed paths in one source per window, rescan the source once instead.
+const MAX_PATHS: usize = 100;
+
 /// Watches the roots of `names` (empty = all sources) and re-indexes changed paths after a
-/// 1 s debounce. Returns only if the watcher cannot start.
+/// 1 s debounce. Also watches `$HOARD_HOME/config.toml`: on change, reloads it, indexes
+/// (pruning removed sources, adding new ones) and re-registers the roots. Returns only if
+/// the watcher cannot start.
 pub fn watch(svc: &mut Services, names: &[String]) -> Result<(), String> {
+    let home = config::hoard_home();
+    let home = dunce::canonicalize(&home).unwrap_or(home);
+    let cfg_path = home.join("config.toml");
     let (tx, rx) = mpsc::channel();
-    let mut watcher = notify::recommended_watcher(tx).map_err(|e| format!("watch: {e}"))?;
-    let roots: Vec<(String, PathBuf)> = svc
-        .sources()
-        .iter()
-        .filter(|s| names.is_empty() || names.contains(&s.name))
-        .map(|s| (s.name.clone(), PathBuf::from(&s.root)))
-        .collect();
-    for (name, root) in &roots {
-        if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
-            eprintln!("watch: {name}: {e}");
-        }
-    }
-    eprintln!("watch: {} source(s)", roots.len());
+    let (mut _watcher, mut roots) = start(&tx, svc, names, &home)?;
     while let Ok(first) = rx.recv() {
         let deadline = Instant::now() + DEBOUNCE;
         let mut events = vec![first];
         while let Ok(e) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             events.push(e);
         }
+        let events: Vec<notify::Event> = events
+            .into_iter()
+            .filter_map(|ev| ev.map_err(|e| eprintln!("watch: {e}")).ok())
+            .filter(|ev| !ev.kind.is_access()) // our own reads, on some platforms
+            .collect();
+        // Config first, so paths of a source removed in this window map to nothing.
+        if events.iter().any(|ev| ev.paths.contains(&cfg_path)) {
+            match reload(svc, names) {
+                Ok(()) => (_watcher, roots) = start(&tx, svc, names, &home)?,
+                Err(e) => eprintln!("watch: config: {e}"),
+            }
+        }
         let mut changed: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-        for ev in events {
-            let ev = match ev {
-                Ok(ev) => ev,
-                Err(e) => {
-                    eprintln!("watch: {e}");
-                    continue;
-                }
-            };
+        for ev in &events {
             // Events were dropped (e.g. buffer overflow): re-check every root.
             if ev.need_rescan() {
                 for (name, _) in &roots {
                     changed.entry(name).or_default().insert(String::new());
                 }
-            }
-            // Our own reads show up as access events on some platforms.
-            if ev.kind.is_access() {
-                continue;
             }
             for p in &ev.paths {
                 let Some((name, rel)) = roots.iter().find_map(|(n, r)| {
@@ -95,7 +92,11 @@ pub fn watch(svc: &mut Services, names: &[String]) -> Result<(), String> {
             }
         }
         for (name, rels) in changed {
-            let rels: Vec<String> = rels.into_iter().collect();
+            let rels: Vec<String> = if rels.len() > MAX_PATHS {
+                vec![String::new()]
+            } else {
+                rels.into_iter().collect()
+            };
             match svc.refresh(name, &rels) {
                 Ok(r) if r.changed + r.deleted > 0 => eprintln!(
                     "watch: {name}: changed {}, deleted {}, embedded {} in {:.2}s",
@@ -106,6 +107,60 @@ pub fn watch(svc: &mut Services, names: &[String]) -> Result<(), String> {
                 ),
                 Ok(_) => {}
                 Err(e) => eprintln!("watch: {e}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A watcher on the roots of `names` (empty = all) and on `home` (for config.toml).
+fn start(
+    tx: &mpsc::Sender<notify::Result<notify::Event>>,
+    svc: &Services,
+    names: &[String],
+    home: &Path,
+) -> Result<(notify::RecommendedWatcher, Vec<(String, PathBuf)>), String> {
+    let mut watcher = notify::recommended_watcher(tx.clone()).map_err(|e| format!("watch: {e}"))?;
+    let roots: Vec<(String, PathBuf)> = svc
+        .sources()
+        .iter()
+        .filter(|s| names.is_empty() || names.contains(&s.name))
+        .map(|s| (s.name.clone(), PathBuf::from(&s.root)))
+        .collect();
+    for (name, root) in &roots {
+        if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
+            eprintln!("watch: {name}: {e}");
+        }
+    }
+    if let Err(e) = watcher.watch(home, RecursiveMode::NonRecursive) {
+        eprintln!("watch: {}: {e}", home.display());
+    }
+    eprintln!("watch: {} source(s)", roots.len());
+    Ok((watcher, roots))
+}
+
+/// Rebuilds `svc` from config.toml (a changed `[embed]` gets its own embedder) and indexes.
+fn reload(svc: &mut Services, names: &[String]) -> Result<(), String> {
+    *svc = Services::local()?;
+    eprintln!("watch: config reloaded");
+    // Named sources that were removed are pruned by any `index` call; skip them.
+    let picked: Vec<Option<String>> = if names.is_empty() {
+        vec![None]
+    } else {
+        svc.sources()
+            .iter()
+            .filter(|s| names.contains(&s.name))
+            .map(|s| Some(s.name.clone()))
+            .collect()
+    };
+    for name in picked {
+        for r in svc.index(name.as_deref())? {
+            match r {
+                Ok(r) => eprintln!(
+                    "index: {}: changed {}, deleted {}, embedded {}",
+                    r.source, r.changed, r.deleted, r.embedded
+                ),
+                Err(e) => eprintln!("index: {e}"),
             }
         }
     }

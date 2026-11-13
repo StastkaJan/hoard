@@ -28,6 +28,8 @@ const DEFAULT_REFS: u64 = 50;
 const MAX_REFS: u64 = 200;
 /// Repo map size when `outline` gets no path (~6 KB of text).
 const MAP_TOKENS: usize = 1500;
+/// Most a file outline returns (~16 KB of text), besides [`READ_LINES`].
+const OUTLINE_TOKENS: usize = 4000;
 
 type RpcResult = Result<Value, (i64, String)>;
 
@@ -466,6 +468,8 @@ async fn outline(b: &impl Backend, args: Value) -> Result<String, String> {
             )
         });
     };
+    // Stored paths use `/`; accept `\` as `read` does.
+    let path = path.replace('\\', "/");
     let syms = b.outline(&a.source, &path).await?;
     if syms.is_empty() {
         return Ok(format!("[{}] {path}: no definitions found", a.source));
@@ -473,11 +477,13 @@ async fn outline(b: &impl Backend, args: Value) -> Result<String, String> {
     Ok(format!("[{}] {path}\n{}", a.source, format_outline(&syms)))
 }
 
-/// One line per symbol, indented by how many earlier symbols' ranges enclose it.
+/// One line per symbol, indented by how many earlier symbols' ranges enclose it; at most
+/// [`READ_LINES`] lines and [`OUTLINE_TOKENS`], then a note pointing at the rest.
 fn format_outline(syms: &[Symbol]) -> String {
     let mut open: Vec<u32> = Vec::new();
     let mut lines = Vec::new();
-    for s in syms {
+    let mut chars = 0;
+    for (i, s) in syms.iter().enumerate() {
         while open.last().is_some_and(|&end| end < s.start_line) {
             open.pop();
         }
@@ -491,6 +497,17 @@ fn format_outline(syms: &[Symbol]) -> String {
         );
         if let (true, Some(p)) = (open.is_empty(), &s.parent) {
             l += &format!(" (in {p})");
+        }
+        chars += l.len() + 1;
+        if lines.len() == READ_LINES || chars > OUTLINE_TOKENS * 4 {
+            let rest = &syms[i..];
+            let end = rest.iter().map(|s| s.end_line).max().unwrap_or(s.end_line);
+            lines.push(format!(
+                "[{} more definitions; read lines {}-{end}]",
+                rest.len(),
+                s.start_line
+            ));
+            break;
         }
         lines.push(l);
         open.push(s.end_line);
@@ -618,6 +635,9 @@ mod tests {
                     sym("parse_args", Some("Cli"), 3, 5),
                     sym("main", None, 12, 14),
                 ]),
+                "big.rs" => Ok((1..=450)
+                    .map(|i| sym("f", None, i * 2, i * 2 + 1))
+                    .collect()),
                 _ => Err(format!("app: {path} is not indexed")),
             }
         }
@@ -893,6 +913,18 @@ mod tests {
         assert_eq!(
             t,
             "[app] src/a.rs\n1-10 function fn Cli() {\n  3-5 function fn parse_args() {\n12-14 function fn main() {"
+        );
+        let (t, _) = call_tool(
+            &b,
+            "outline",
+            json!({ "source": "app", "path": "src\\a.rs" }),
+        );
+        assert!(t.starts_with("[app] src/a.rs\n1-10"), "{t}");
+        let (t, _) = call_tool(&b, "outline", json!({ "source": "app", "path": "big.rs" }));
+        assert_eq!(t.lines().count(), 1 + READ_LINES + 1);
+        assert!(
+            t.ends_with("\n[50 more definitions; read lines 802-901]"),
+            "{t}"
         );
         let (t, err) = call_tool(&b, "outline", json!({ "source": "app", "path": "x" }));
         assert!(err && t.contains("not indexed"), "{t}");

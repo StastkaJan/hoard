@@ -1,10 +1,11 @@
 //! Composition root: config + store built once; surfaces get `&Services` and never name `store::`.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hoard_core::model::{File, Source, SourceKind, Symbol};
@@ -27,13 +28,14 @@ pub struct Services {
     prune: bool,
     /// `[embed]`; `None` = keyword only.
     embed_cfg: Option<config::Embed>,
-    /// Built on first use, so commands that never embed never load a model.
-    embedder: OnceCell<Option<Box<dyn Embed>>>,
+    /// Held while this `Services` indexes (or set by `with_embedder`); otherwise each use
+    /// borrows `embed::SHARED`, which loads on first use and drops the model when idle.
+    embedder: RefCell<Option<Arc<dyn Embed>>>,
     embed_warned: Cell<bool>,
     batch: usize,
-    /// Set once this process holds `index.lock` (`try_become_indexer`); the flag is set when
-    /// the background initial index has finished.
-    indexer: OnceCell<(std::fs::File, Arc<AtomicBool>)>,
+    /// The background indexer thread (`try_become_indexer`), which owns `index.lock`; the
+    /// flag is set when its initial index has finished.
+    indexer: RefCell<Option<(JoinHandle<()>, Arc<AtomicBool>)>>,
 }
 
 /// What one `index` run did to one source.
@@ -96,10 +98,10 @@ impl Services {
             store: db(Store::open(db_path))?,
             prune: true,
             embed_cfg: None,
-            embedder: OnceCell::new(),
+            embedder: RefCell::new(None),
             embed_warned: Cell::new(false),
             batch: embed::DEFAULT_BATCH,
-            indexer: OnceCell::new(),
+            indexer: RefCell::new(None),
         })
     }
 
@@ -109,14 +111,14 @@ impl Services {
             .as_ref()
             .and_then(|c| c.batch)
             .unwrap_or(embed::DEFAULT_BATCH)
-            .max(1);
+            .clamp(1, 128);
         self.embed_cfg = cfg;
         self
     }
 
     /// Embeds with `e` (tests use a fake).
     pub fn with_embedder(self, e: Box<dyn Embed>) -> Self {
-        let _ = self.embedder.set(Some(e));
+        *self.embedder.borrow_mut() = Some(Arc::from(e));
         self
     }
 
@@ -172,7 +174,9 @@ impl Services {
     /// process becomes the indexer and, in a background thread with its own connection,
     /// indexes all sources and then watches them until it exits.
     pub fn try_become_indexer(&self) {
-        if self.indexer.get().is_some() {
+        let mut slot = self.indexer.borrow_mut();
+        // A thread that ended (e.g. config broken at start) released the lock: retry.
+        if slot.as_ref().is_some_and(|(t, _)| !t.is_finished()) {
             return;
         }
         let lock = match indexer::try_lock() {
@@ -182,14 +186,16 @@ impl Services {
         };
         eprintln!("indexer: holding lock");
         let done = Arc::new(AtomicBool::new(false));
-        let _ = self.indexer.set((lock, done.clone()));
-        std::thread::spawn(move || {
+        let flag = done.clone();
+        let thread = std::thread::spawn(move || {
+            // Owned here, so the lock is released whenever this thread ends.
+            let _lock = lock;
             let mut svc = match Services::local() {
                 Ok(svc) => svc,
                 Err(e) => return eprintln!("indexer: {e}"),
             };
             let results = svc.index(None);
-            done.store(true, Ordering::Relaxed);
+            flag.store(true, Ordering::Relaxed);
             for r in results.into_iter().flatten() {
                 match r {
                     Ok(r) => eprintln!(
@@ -203,6 +209,7 @@ impl Services {
                 eprintln!("indexer: {e}");
             }
         });
+        *slot = Some((thread, done));
     }
 
     fn index_source(&mut self, src: &Source) -> Result<IndexReport, String> {
@@ -329,8 +336,12 @@ impl Services {
         let top = &scored[..limit.min(scored.len())];
         let ids: Vec<i64> = top.iter().map(|s| s.candidate.id).collect();
         let context = db(self.store.context_chunks(&ids))?;
-        let all = rank::with_context(top, context.iter().map(candidate).collect());
-        Ok(rank::shape(&all, all.len(), DEFAULT_TOKEN_BUDGET))
+        Ok(rank::shape_with_context(
+            &scored,
+            limit,
+            context.iter().map(candidate).collect(),
+            DEFAULT_TOKEN_BUDGET,
+        ))
     }
 }
 
@@ -383,8 +394,9 @@ impl Backend for Services {
                     indexed: self.counts(&s.name)?,
                     indexing: self
                         .indexer
-                        .get()
-                        .is_some_and(|(_, done)| !done.load(Ordering::Relaxed)),
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|(t, done)| !t.is_finished() && !done.load(Ordering::Relaxed)),
                 })
             })
             .collect()
@@ -433,16 +445,32 @@ impl Backend for Services {
 
 /// Embeddings: every failure warns once and falls back to keyword search (spec: works offline).
 impl Services {
-    fn embedder(&self) -> Option<&dyn Embed> {
-        self.embedder
-            .get_or_init(|| {
-                let cfg = self.embed_cfg.as_ref()?;
-                embed::from_config(cfg, &config::hoard_home().join("models")).unwrap_or_else(|e| {
-                    self.warn(&e);
-                    None
-                })
-            })
-            .as_deref()
+    /// `hold`: keep the model while this `Services` lives (the indexer), so it is never
+    /// dropped idle under it and readers in this process share it.
+    fn embedder(&self, hold: bool) -> Option<Arc<dyn Embed>> {
+        if let Some(e) = self.embedder.borrow().clone() {
+            return Some(e);
+        }
+        let cfg = self.embed_cfg.as_ref()?;
+        let models = config::hoard_home().join("models");
+        let got = embed::SHARED.get(cfg, Instant::now(), || embed::from_config(cfg, &models));
+        let e = got.unwrap_or_else(|e| {
+            self.warn(&e);
+            None
+        })?;
+        static SWEEPER: Once = Once::new();
+        SWEEPER.call_once(|| {
+            std::thread::spawn(|| {
+                loop {
+                    std::thread::sleep(Duration::from_secs(30));
+                    embed::SHARED.sweep(Instant::now());
+                }
+            });
+        });
+        if hold {
+            *self.embedder.borrow_mut() = Some(e.clone());
+        }
+        Some(e)
     }
 
     fn warn(&self, e: &str) {
@@ -453,7 +481,7 @@ impl Services {
 
     /// Points `chunk_vec` at the configured model; a new model rebuilds vectors only.
     fn prepare_vectors(&self) -> Result<(), String> {
-        if let Some(e) = self.embedder()
+        if let Some(e) = self.embedder(true)
             && db(self.store.ensure_vectors(e.model_id(), e.dims()))?
         {
             eprintln!(
@@ -467,7 +495,7 @@ impl Services {
     /// Embeds the chunks of `source` that have no vector yet, in batches; returns how many.
     /// A failed batch stops this source; its chunks are retried on the next index run.
     fn embed_pending(&self, source: &str) -> Result<usize, String> {
-        let Some(e) = self.embedder() else {
+        let Some(e) = self.embedder(true) else {
             return Ok(0);
         };
         let pending = db(self.store.chunks_without_vector(source))?;
@@ -478,8 +506,7 @@ impl Services {
                 Ok(vecs) => {
                     let rows: Vec<(i64, Vec<f32>)> =
                         batch.iter().map(|(id, _)| *id).zip(vecs).collect();
-                    db(self.store.put_vectors(&rows))?;
-                    done += rows.len();
+                    done += db(self.store.put_vectors(&rows))?;
                 }
                 Err(err) => {
                     self.warn(&err);
@@ -496,7 +523,7 @@ impl Services {
         let Some(stored) = db(self.store.vector_model())? else {
             return Ok(Vec::new());
         };
-        let Some(e) = self.embedder() else {
+        let Some(e) = self.embedder(false) else {
             return Ok(Vec::new());
         };
         if stored != (e.model_id().to_string(), e.dims()) {

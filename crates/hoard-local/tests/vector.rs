@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use hoard_core::model::{Source, SourceKind};
 use hoard_core::ports::Embedder;
@@ -13,6 +14,8 @@ struct Fake {
     id: String,
     dim: usize,
     fail: bool,
+    /// Runs inside every `embed_documents` call (to change the DB mid-embed).
+    on_docs: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Fake {
@@ -21,6 +24,7 @@ impl Fake {
             id: id.into(),
             dim,
             fail,
+            on_docs: None,
         })
     }
     fn vec(&self, text: &str) -> Vec<f32> {
@@ -49,6 +53,9 @@ impl Embedder for Fake {
     async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
         if self.fail {
             return Err("fake: down".into());
+        }
+        if let Some(f) = &self.on_docs {
+            f();
         }
         Ok(texts.iter().map(|t| self.vec(t)).collect())
     }
@@ -213,4 +220,84 @@ fn expand_adds_neighbours_and_header() {
         assert!(got.iter().any(|s| s == want), "{got:?}");
     }
     assert!(!got.iter().any(|s| s == "delta"), "{got:?}");
+}
+
+#[test]
+fn expand_does_not_trim_the_top_hit() {
+    let (src, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let body = "    let filler = 1; // padding so the chunk is big enough here\n".repeat(75);
+    fs::write(
+        src.path().join("lib.rs"),
+        format!(
+            "use std::io;\n\nfn alpha() {{}}\n\nfn beta_zebra() {{\n{body}}}\n\nfn gamma() {{}}\n"
+        ),
+    )
+    .unwrap();
+    let mut svc = open(src.path(), &home.path().join("hoard.db"));
+    index(&mut svc);
+    let top = |expand| {
+        let opts = SearchOpts {
+            expand,
+            ..SearchOpts::default()
+        };
+        let files = svc.search("zebra", &opts, 1).unwrap();
+        let hit = files[0].hits.iter().find(|h| h.score > 0.0).unwrap();
+        (hit.snippet.len(), files[0].hits.len())
+    };
+    let (plain, _) = top(false);
+    let (expanded, n) = top(true);
+    assert!(plain > 4000, "{plain}");
+    assert!(expanded >= plain, "{expanded} < {plain}");
+    assert!(n > 1, "context still added when there is budget");
+}
+
+#[test]
+fn chunks_deleted_during_embed_get_no_vectors_and_ids_can_be_reused() {
+    let (src, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write_fixture(src.path());
+    let db = home.path().join("hoard.db");
+    let mut fake = Fake::boxed("fake/a", 64, false);
+    let other = db.clone();
+    // Another process runs `hoard remove s` while the batch is being embedded.
+    fake.on_docs = Some(Box::new(move || {
+        rusqlite::Connection::open(&other)
+            .unwrap()
+            .execute_batch("PRAGMA foreign_keys = ON; DELETE FROM source WHERE name = 's';")
+            .unwrap();
+    }));
+    let mut svc = open(src.path(), &db).with_embedder(fake);
+    assert_eq!(index(&mut svc).embedded, 0);
+    assert_eq!(vectors(&db), 0, "no orphan vectors");
+    // Re-added: its new chunks reuse the freed ids and still embed.
+    let mut svc = open(src.path(), &db).with_embedder(Fake::boxed("fake/a", 64, false));
+    let r = index(&mut svc);
+    assert_eq!((r.changed, r.embedded), (2, 2));
+    assert_eq!(vectors(&db), chunks(&svc));
+}
+
+#[test]
+fn hanging_embed_server_falls_back_to_keyword_within_the_query_timeout() {
+    let (src, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write_fixture(src.path());
+    let db = home.path().join("hoard.db");
+    index(&mut open(src.path(), &db).with_embedder(Fake::boxed("fake/a", 64, false)));
+    // Accepts connections (into the backlog) and never answers.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cfg = config::Embed {
+        provider: "ollama".into(),
+        model: Some("m".into()),
+        url: Some(format!("http://{}", server.local_addr().unwrap())),
+        api_key_env: None,
+        batch: None,
+    };
+    let svc = open(src.path(), &db).with_embed_config(Some(cfg));
+    let t = Instant::now();
+    assert_eq!(paths(&svc, "zebra", Mode::Hybrid), ["zoo.txt"]);
+    assert!(t.elapsed() < Duration::from_secs(12), "{:?}", t.elapsed());
+    // The failure is remembered: the next search does not wait again.
+    let t = Instant::now();
+    assert_eq!(paths(&svc, "zebra", Mode::Hybrid), ["zoo.txt"]);
+    // Under the 10 s timeout; slack for parallel tests loading through the same shared slot.
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    drop(server);
 }

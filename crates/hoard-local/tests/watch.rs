@@ -137,6 +137,11 @@ fn index_watch_reindexes_edits_and_deletes_but_not_ignored_or_secret_files() {
     std::fs::write(root.join("ignored.txt"), "xyzzyplugh\n").unwrap();
     std::fs::write(root.join(".env"), "API_KEY=frobozzwand\n").unwrap();
     std::fs::remove_file(root.join("lib.rs")).unwrap();
+    // Written last: once it is searchable, the watcher has seen the files written before it.
+    std::fs::write(root.join("sentinel.rs"), "fn written_sentinel() {}\n").unwrap();
+    within(Duration::from_secs(5), || {
+        cli_search(home.path(), "written_sentinel").contains("sentinel.rs")
+    });
     within(Duration::from_secs(5), || {
         cli_search(home.path(), "alpha_one").contains("no results")
     });
@@ -193,4 +198,100 @@ fn one_mcp_process_indexes_and_another_takes_over_when_it_dies() {
     });
     assert_eq!(a.stderr().matches("indexer: holding lock").count(), 1);
     assert_eq!(b.stderr().matches("indexer: holding lock").count(), 1);
+}
+
+#[test]
+fn watcher_follows_config_removed_source_stays_gone_added_one_is_indexed_and_watched() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let (a, b) = (src.path().join("a"), src.path().join("b"));
+    for (dir, body) in [(&a, "fn alpha_one() {}\n"), (&b, "fn beta_two() {}\n")] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("lib.rs"), body).unwrap();
+    }
+    assert!(
+        hoard(home.path(), &["add", a.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let w = Proc::spawn(home.path(), &["index", "--watch"]);
+    w.wait_stderr("watch: 1 source(s)");
+
+    assert!(hoard(home.path(), &["remove", "a"]).status.success());
+    std::fs::write(a.join("late.rs"), "fn ghost_phantom() {}\n").unwrap();
+    assert!(
+        hoard(home.path(), &["add", b.to_str().unwrap()])
+            .status
+            .success()
+    );
+    within(Duration::from_secs(10), || {
+        cli_search(home.path(), "beta_two").contains("lib.rs")
+    });
+    std::fs::write(
+        b.join("new.rs"),
+        "fn beta_new() {}
+",
+    )
+    .unwrap();
+    within(Duration::from_secs(5), || {
+        cli_search(home.path(), "beta_new").contains("new.rs")
+    });
+    // a's edit happened before b was added and watched: had it been taken, it would show.
+    assert!(cli_search(home.path(), "ghost_phantom").contains("no results"));
+    assert!(cli_search(home.path(), "alpha_one").contains("no results"));
+    assert!(
+        !w.stderr().contains("watch: no source named"),
+        "{}",
+        w.stderr()
+    );
+}
+
+#[test]
+fn indexer_thread_that_dies_releases_the_lock_and_a_later_request_retries() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let root = src.path().join("app");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("lib.rs"),
+        "fn alpha_one() {}
+",
+    )
+    .unwrap();
+    assert!(
+        hoard(home.path(), &["add", root.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let cfg = home.path().join("config.toml");
+    let good = std::fs::read_to_string(&cfg).unwrap();
+    let init = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": { "name": "test", "version": "0" } } });
+
+    // `a` loads the good config while `w` holds the lock.
+    let mut w = Proc::spawn(home.path(), &["index", "--watch"]);
+    w.wait_stderr("watch: 1 source(s)");
+    let mut a = Proc::spawn(home.path(), &["mcp"]);
+    a.rpc(init.clone());
+    std::fs::write(&cfg, "this is not toml [[[\n").unwrap();
+    w.child.kill().unwrap();
+    w.child.wait().unwrap();
+    // `a` takes the lock; its indexer thread fails on the broken config and ends.
+    within(Duration::from_secs(5), || {
+        a.rpc(init.clone());
+        a.stderr().contains("indexer: holding lock")
+    });
+    a.wait_stderr("config.toml:");
+    // The lock went with the thread.
+    within(Duration::from_secs(5), || {
+        !String::from_utf8_lossy(&hoard(home.path(), &["index"]).stderr)
+            .contains("another hoard process is indexing")
+    });
+    std::fs::write(&cfg, good).unwrap();
+    assert!(hoard(home.path(), &["index"]).status.success());
+    // And the next request makes `a` the indexer again.
+    a.rpc(init.clone());
+    a.wait_stderr("watch: 1 source(s)");
+    assert_eq!(a.stderr().matches("indexer: holding lock").count(), 2);
 }

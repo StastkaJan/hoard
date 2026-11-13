@@ -1,7 +1,5 @@
 //! Ranking: fuse candidate lists with RRF, apply boosts, shape into grouped, budget-trimmed hits.
 
-use std::collections::HashMap;
-
 use serde::Serialize;
 
 use crate::model::ChunkId;
@@ -80,17 +78,6 @@ fn rrf_term(rank: u32, k: f64) -> f64 {
     1.0 / (k + f64::from(rank))
 }
 
-/// Reciprocal Rank Fusion; each list is best-first, rank 1 = index 0.
-pub fn rrf(lists: &[&[ChunkId]], k: f64) -> HashMap<ChunkId, f64> {
-    let mut out = HashMap::new();
-    for list in lists {
-        for (i, id) in list.iter().enumerate() {
-            *out.entry(*id).or_insert(0.0) += rrf_term(i as u32 + 1, k);
-        }
-    }
-    out
-}
-
 /// RRF base from each candidate's ranks, then boosts; best first.
 pub fn score(candidates: Vec<Candidate>, q: &Analyzed, include_tests: bool) -> Vec<Scored> {
     let mut out: Vec<Scored> = candidates
@@ -140,20 +127,50 @@ pub fn score(candidates: Vec<Candidate>, q: &Analyzed, include_tests: bool) -> V
 /// Take the top `limit` (input best-first, as `score` returns), trim snippets so
 /// loc + symbol + snippet text fits `token_budget` (4 chars/token), group by file.
 pub fn shape(scored: &[Scored], limit: usize, token_budget: usize) -> Vec<FileHits> {
+    shape_with_context(scored, limit, Vec::new(), token_budget)
+}
+
+/// `expand`: shapes the top `limit` exactly as `shape` does, then adds each `context` chunk
+/// not already among them, once, with score 0 (context, not a match), from what budget is left.
+pub fn shape_with_context(
+    scored: &[Scored],
+    limit: usize,
+    context: Vec<Candidate>,
+    token_budget: usize,
+) -> Vec<FileHits> {
     let top = &scored[..limit.min(scored.len())];
     let mut remaining = token_budget * 4;
     let mut files: Vec<FileHits> = Vec::new();
-    for (i, s) in top.iter().enumerate() {
+    add_hits(&mut files, top, &mut remaining);
+    let mut extra: Vec<Scored> = Vec::new();
+    for c in context {
+        if top.iter().chain(&extra).all(|s| s.candidate.id != c.id) {
+            extra.push(Scored {
+                candidate: c,
+                score: 0.0,
+            });
+        }
+    }
+    add_hits(&mut files, &extra, &mut remaining);
+    for f in &mut files {
+        f.hits.sort_by_key(|h| start_line(&h.loc));
+    }
+    files
+}
+
+/// Appends `hits` to `files`, each trimmed to a fair share of `remaining` chars.
+fn add_hits(files: &mut Vec<FileHits>, hits: &[Scored], remaining: &mut usize) {
+    for (i, s) in hits.iter().enumerate() {
         let c = &s.candidate;
         let loc = format!("{}:{}-{}", c.path, c.start_line, c.end_line);
         let overhead = loc.len() + c.symbol.as_ref().map_or(0, String::len);
-        if overhead > remaining {
+        if overhead > *remaining {
             break;
         }
         // Fair share of what is left, so short snippets pass their slack down the list.
-        let share = remaining / (top.len() - i);
+        let share = *remaining / (hits.len() - i);
         let snippet = trim(&c.content, share.saturating_sub(overhead));
-        remaining -= overhead + snippet.len();
+        *remaining -= overhead + snippet.len();
         let hit = Hit {
             loc,
             symbol: c.symbol.clone(),
@@ -172,25 +189,6 @@ pub fn shape(scored: &[Scored], limit: usize, token_budget: usize) -> Vec<FileHi
             }),
         }
     }
-    for f in &mut files {
-        f.hits.sort_by_key(|h| start_line(&h.loc));
-    }
-    files
-}
-
-/// `expand`: `top` (best first) then each context chunk not already in it, once, with score 0
-/// so it reads as context rather than a match. Pass the result to `shape` with its full length.
-pub fn with_context(top: &[Scored], context: Vec<Candidate>) -> Vec<Scored> {
-    let mut out = top.to_vec();
-    for c in context {
-        if out.iter().all(|s| s.candidate.id != c.id) {
-            out.push(Scored {
-                candidate: c,
-                score: 0.0,
-            });
-        }
-    }
-    out
 }
 
 fn start_line(loc: &str) -> u32 {
@@ -227,17 +225,6 @@ mod tests {
             content: content.into(),
             ranks: vec![(List::Keyword, rank)],
         }
-    }
-
-    #[test]
-    fn rrf_math() {
-        let a: &[ChunkId] = &[1, 2];
-        let b: &[ChunkId] = &[2];
-        let r = rrf(&[a, b], RRF_K);
-        assert!((r[&1] - 1.0 / 61.0).abs() < 1e-12);
-        assert!((r[&2] - (1.0 / 62.0 + 1.0 / 61.0)).abs() < 1e-12);
-        assert!(r[&2] > r[&1]);
-        assert!(rrf(&[], RRF_K).is_empty());
     }
 
     #[test]
@@ -374,12 +361,39 @@ mod tests {
             cand(2, "a.rs", None, "hit", 1),
             cand(1, "a.rs", None, "before", 1),
         ];
-        let out = with_context(&top, ctx);
-        let got: Vec<(ChunkId, f64)> = out.iter().map(|s| (s.candidate.id, s.score)).collect();
-        assert_eq!(got, vec![(2, 1.0), (1, 0.0)]);
-        let files = shape(&out, out.len(), DEFAULT_TOKEN_BUDGET);
-        let locs: Vec<&str> = files[0].hits.iter().map(|h| h.loc.as_str()).collect();
-        assert_eq!(locs, vec!["a.rs:10-15", "a.rs:20-25"]);
+        let files = shape_with_context(&top, 1, ctx, DEFAULT_TOKEN_BUDGET);
+        let got: Vec<(&str, f64)> = files[0]
+            .hits
+            .iter()
+            .map(|h| (h.loc.as_str(), h.score))
+            .collect();
+        assert_eq!(got, vec![("a.rs:10-15", 0.0), ("a.rs:20-25", 1.0)]);
+    }
+
+    #[test]
+    fn context_only_gets_the_budget_matches_leave() {
+        let big = "line of code here
+"
+        .repeat(100);
+        let top = vec![Scored {
+            candidate: cand(2, "a.rs", None, &big, 1),
+            score: 1.0,
+        }];
+        let ctx = vec![
+            cand(1, "a.rs", None, &big, 1),
+            cand(3, "a.rs", None, &big, 1),
+        ];
+        let plain = shape(&top, 1, 500);
+        let expanded = shape_with_context(&top, 1, ctx, 500);
+        let hit = |f: &[FileHits]| {
+            f[0].hits
+                .iter()
+                .find(|h| h.score > 0.0)
+                .unwrap()
+                .snippet
+                .len()
+        };
+        assert_eq!(hit(&expanded), hit(&plain));
     }
 
     #[test]

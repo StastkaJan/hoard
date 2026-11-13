@@ -29,7 +29,7 @@ Each step: run the tests → failing test → code → full check green → tick
 - [x] 2.3 Symbols + refs via tree-sitter tag queries; `symbol`, `references`, `outline`. (verify: 95 % def hit rate on sample)
 - [x] 2.4 Repo map (rank by ref count, token budget). (verify: snapshot test)
 - [x] 2.5 Watcher (debounced per-file reindex) run only by the holder of the OS file lock on `~/.hoard/index.lock` (`fs4`/`fd-lock`); others write only proposal rows, lazy takeover. (verify: edit → searchable < 5 s; two `hoard mcp` processes → one watcher; kill the holder → the other takes over on next request)
-- [ ] 2.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
+- [x] 2.r Fresh-eyes review: a subagent gets only this milestone's diff + `docs/spec.md`; fix or log each finding. (verify: findings listed in progress log)
 
 ## Milestone 3 — knowledge + write-back (local)
 - [ ] 3.1 Notes: frontmatter, backlinks, tags; `note`; skills → MCP prompts. (verify: fixture KB tests)
@@ -80,3 +80,4 @@ Each step: run the tests → failing test → code → full check green → tick
 - 2026-11-11: GitHub issues #1 (classic RAG over company documents → 3.5) and #2 (tone guides for PR texts → 3.6) added to architecture and plan.
 - 2026-11-12: 2.1–2.4 done. Default local embedder jina-embeddings-v2-base-code (no [embed] = keyword only). Fusion weights keyword 1 / symbol 1 / vector 2. Eval: keyword 0.86/0.75, vector 0.97/0.89, hybrid 1.00/0.86. Open: first-index throughput ~6 chunks/s on CPU (42 min for the eval set) misses the spec's 3-min target — user decision.
 - 2026-11-12: 2.5 done. Indexer lock = std `File::try_lock` on `$HOARD_HOME/index.lock` (no fs4/fd-lock needed); `hoard index [--watch]` takes it or fails, `hoard mcp` tries it per request and then indexes + watches in a background thread; `notify` watcher, 1 s window, per-path refresh through the walk rules. Edit searchable ~1.1 s (Windows, debug). Search while the holder is still on its first index: `partial: true` line. Keyword eval unchanged 0.86/0.75. Not verified: Linux/macOS notify.
+- 2026-11-13: Milestone 2 done. 2.r review: 16 findings (3 high: lock held after indexer thread death, watcher ignored config changes, model loaded per process/twice). Fixed 1–8 + low 9–12, 14, 16. Logged, not fixed: model download not pinned to a revision/hash (10), partial:true only in the holder (13), fastembed dependency weight (15). Eval unchanged: keyword 0.86/0.75, hybrid (jina) 1.00/0.86. Open user decision: default local model vs first-index speed (jina ~6 chunks/s).

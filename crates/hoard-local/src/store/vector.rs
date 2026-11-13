@@ -78,16 +78,27 @@ impl Store {
             .collect()
     }
 
-    /// Stores vectors (rowid = chunk id) in one transaction.
-    pub fn put_vectors(&self, rows: &[(i64, Vec<f32>)]) -> Result<()> {
+    /// Stores vectors (rowid = chunk id) in one transaction; returns how many. Skips chunks
+    /// deleted meanwhile (e.g. another process removed the source during a long embed) and
+    /// replaces a stale vector at the same rowid, so a reused chunk id cannot collide.
+    pub fn put_vectors(&self, rows: &[(i64, Vec<f32>)]) -> Result<usize> {
         let tx = self.db.unchecked_transaction()?;
+        let mut stored = 0;
         {
-            let mut st = tx.prepare("INSERT INTO chunk_vec(rowid, embedding) VALUES (?1, ?2)")?;
+            let mut exists = tx.prepare("SELECT EXISTS (SELECT 1 FROM chunk WHERE id = ?1)")?;
+            let mut del = tx.prepare("DELETE FROM chunk_vec WHERE rowid = ?1")?;
+            let mut ins = tx.prepare("INSERT INTO chunk_vec(rowid, embedding) VALUES (?1, ?2)")?;
             for (id, v) in rows {
-                st.execute(params![id, blob(v)])?;
+                if !exists.query_row([id], |r| r.get::<_, bool>(0))? {
+                    continue;
+                }
+                del.execute([id])?;
+                ins.execute(params![id, blob(v)])?;
+                stored += 1;
             }
         }
-        tx.commit()
+        tx.commit()?;
+        Ok(stored)
     }
 
     /// Nearest chunks to `query` by cosine distance (in `bm25`: lower is better), best first.
