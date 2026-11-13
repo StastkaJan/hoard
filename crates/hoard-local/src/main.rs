@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use hoard_core::eval;
@@ -375,13 +376,17 @@ fn run_eval(file: &Path, mode: Mode) -> Result<(), String> {
         .map(|r| r.elapsed.as_secs_f64())
         .sum();
     let mut failed = None;
+    let mut times = Vec::new();
     let s = eval::score(&set, 5, |q| {
         let opts = SearchOpts {
             sources: vec![q.source.clone()],
             mode,
             ..SearchOpts::default()
         };
-        match svc.search(&q.query, &opts, 10) {
+        let t0 = Instant::now();
+        let found = svc.search(&q.query, &opts, 10);
+        times.push(t0.elapsed());
+        match found {
             Ok(files) => files.into_iter().map(|f| f.path).collect(),
             Err(e) => {
                 failed.get_or_insert(e);
@@ -392,8 +397,11 @@ fn run_eval(file: &Path, mode: Mode) -> Result<(), String> {
     if let Some(e) = failed {
         return Err(e);
     }
+    times.sort();
+    // The first search may load a model; the median ignores it.
+    let median_ms = times.get(times.len() / 2).map_or(0, |t| t.as_millis());
     println!(
-        "Recall@5 {:.2}  MRR {:.2}  ({} queries, index {:.2}s)",
+        "Recall@5 {:.2}  MRR {:.2}  ({} queries, index {:.2}s, search median {median_ms} ms)",
         s.recall, s.mrr, s.queries, index_secs
     );
     if !s.missed.is_empty() {

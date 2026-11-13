@@ -36,7 +36,7 @@ Local works on its own. Server and Worker are both **remotes**: optional, fed by
 1. Register/unregister sources (CLI + `~/.hoard/config.toml`). Each source keeps its own rows; no cross-source collisions.
 2. Indexing: `.gitignore` + default ignores, secret filter, content-hash incremental reindex, file watcher, `hoard index`.
 3. Chunking: tree-sitter for Rust, TS/JS, Python (Go, Java, C/C++, C# after v1 unless the eval repos need them; line-window fallback meanwhile); markdown by heading; line-window fallback; long definitions split with the signature prepended to each part; no overlap.
-4. Retrieval: BM25 + vector fused with RRF, identifier boost, test-file down-rank (opt-in include), optional rerank, grouped by file, adjacent-chunk expansion. Same ranking code on every host.
+4. Retrieval: BM25 + vector fused with RRF, identifier boost, test-file down-rank (opt-in include), grouped by file, adjacent-chunk expansion. Same ranking code on every host.
 5. Code intelligence: definitions, references/callers, file outline, repo map (symbols ranked by reference count, token-budgeted), git log/blame (hosts with git, sources with a repo).
 6. Knowledge: read/list/search notes, backlinks, tags; skills exposed as MCP prompts.
 7. Write-back: `propose` → proposal; review (CLI + web UI) shows diff, approve, reject. Direct write only for sources with `auto_approve`.

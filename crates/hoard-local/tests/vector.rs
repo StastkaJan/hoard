@@ -293,7 +293,9 @@ fn hanging_embed_server_falls_back_to_keyword_within_the_query_timeout() {
     let svc = open(src.path(), &db).with_embed_config(Some(cfg));
     let t = Instant::now();
     assert_eq!(paths(&svc, "zebra", Mode::Hybrid), ["zoo.txt"]);
-    assert!(t.elapsed() < Duration::from_secs(12), "{:?}", t.elapsed());
+    // 10 s timeout + up to ~2 s waiting on the shared slot while a parallel test's load is
+    // refused (Windows retries a refused connect for ~2 s).
+    assert!(t.elapsed() < Duration::from_secs(14), "{:?}", t.elapsed());
     // The failure is remembered: the next search does not wait again.
     let t = Instant::now();
     assert_eq!(paths(&svc, "zebra", Mode::Hybrid), ["zoo.txt"]);
