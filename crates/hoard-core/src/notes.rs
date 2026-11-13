@@ -20,6 +20,38 @@ static MD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\]\(<?([^)\s<>#]+\.(?:md|markdown))(?:#[^)\s>]*)?>?(?:\s[^)]*)?\)").unwrap()
 });
 
+/// Largest proposed note (content, patch, or the file a patch produces).
+pub const MAX_PROPOSAL_BYTES: usize = 256 * 1024;
+
+/// A proposal path in stored form (`/`-separated), or why it is refused: must be a relative,
+/// normalised `.md` path with no `.`/`..`/empty segment, no `.git`, no `:` (drives, NTFS
+/// streams), no `~` (8.3 short names such as `GIT~1`), no segment ending in `.` or space
+/// (Windows aliases), and not a secret path. The host still checks it against the disk.
+pub fn proposal_path(path: &str) -> Result<String, String> {
+    let p = path.replace('\\', "/");
+    let refuse = |why: &str| Err(format!("refused path {path:?}: {why}"));
+    if p.is_empty() || p.len() > 512 || p.starts_with('/') {
+        return refuse("want a relative path inside the source");
+    }
+    if !p.ends_with(".md") {
+        return refuse("only .md notes can be proposed");
+    }
+    for seg in p.split('/') {
+        if matches!(seg, "" | "." | "..")
+            || seg.eq_ignore_ascii_case(".git")
+            || seg.ends_with(['.', ' '])
+            || seg.contains([':', '~'])
+            || seg.contains(char::is_control)
+        {
+            return refuse("want a normalised relative path (no ., .., .git, :, ~)");
+        }
+    }
+    if crate::secrets::is_secret_path(&p) {
+        return refuse("secret path");
+    }
+    Ok(p)
+}
+
 /// Frontmatter YAML (between a leading `---` line and the next `---`/`...` line) and the body.
 pub fn split(text: &str) -> (Option<&str>, &str) {
     let Some(rest) = text.strip_prefix("---\n") else {
@@ -236,6 +268,33 @@ mod tests {
             source: source.into(),
             path: path.into(),
             note: parse(path, text).0,
+        }
+    }
+
+    #[test]
+    fn proposal_paths() {
+        assert_eq!(proposal_path(r"tones\press.md").unwrap(), "tones/press.md");
+        assert_eq!(proposal_path("a.md").unwrap(), "a.md");
+        for bad in [
+            "",
+            "/abs.md",
+            "C:/x.md",
+            "c:x.md",
+            "../x.md",
+            "a/../x.md",
+            "./x.md",
+            "a//x.md",
+            ".git/x.md",
+            ".GIT/x.md",
+            "GIT~1/x.md",
+            "a./x.md",
+            "a.md:stream.md",
+            "x.txt",
+            "x.md.exe",
+            ".env.md",
+            "a\nb.md",
+        ] {
+            assert!(proposal_path(bad).is_err(), "{bad:?} accepted");
         }
     }
 

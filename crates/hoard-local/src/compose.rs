@@ -8,16 +8,19 @@ use std::sync::{Arc, Once};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use hoard_core::model::{File, Source, SourceKind, Symbol};
+use hoard_core::model::{File, Proposal, Source, SourceKind, Symbol};
 use hoard_core::notes;
-use hoard_core::ports::{Backend, Caps, NoteHit, RefHit, SearchParams, SourceInfo, SymbolHit};
+use hoard_core::ports::{
+    Backend, Caps, History, NoteHit, ProposeParams, Proposed, RefHit, SearchParams, SourceInfo,
+    SymbolHit,
+};
 use hoard_core::query;
 use hoard_core::rank::{self, Candidate, DEFAULT_TOKEN_BUDGET, FileHits, List};
 use hoard_core::secrets::redact;
 
 use crate::embed::{self, Embed};
 use crate::store::{Filter, KeywordHit, Store};
-use crate::{config, guard, indexer, ingest, sources};
+use crate::{config, git, guard, indexer, ingest, sources};
 
 /// Candidates fetched per list before fusion.
 const CANDIDATES: usize = 50;
@@ -37,6 +40,8 @@ pub struct Services {
     /// The background indexer thread (`try_become_indexer`), which owns `index.lock`; the
     /// flag is set when its initial index has finished.
     indexer: RefCell<Option<(JoinHandle<()>, Arc<AtomicBool>)>>,
+    /// MCP `clientInfo.name`: the git author of this session's proposals.
+    client: RefCell<Option<String>>,
 }
 
 /// What one `index` run did to one source.
@@ -103,6 +108,7 @@ impl Services {
             embed_warned: Cell::new(false),
             batch: embed::DEFAULT_BATCH,
             indexer: RefCell::new(None),
+            client: RefCell::new(None),
         })
     }
 
@@ -506,12 +512,134 @@ impl Backend for Services {
         db(self.store.prompt_notes())
     }
 
+    async fn history(
+        &self,
+        source: &str,
+        path: &str,
+        lines: Option<(u32, u32)>,
+        limit: usize,
+    ) -> Result<History, String> {
+        let src = self.known(source)?;
+        let (_, rel) = guard::resolve(&src.root, path, |p| db(self.store.has_file(source, p)))?;
+        let root = Path::new(&src.root);
+        if !git::is_repo(root) {
+            return Err(format!("history: source {source} is not a git repository"));
+        }
+        Ok(History {
+            log: git::log(root, &rel, limit)?,
+            blame: match lines {
+                Some((s, e)) => git::blame(root, &rel, s, e)?,
+                None => Vec::new(),
+            },
+        })
+    }
+
+    async fn propose(&self, p: &ProposeParams) -> Result<Proposed, String> {
+        let src = self.known(&p.source)?;
+        let id = git::ulid();
+        let author = git::author(self.client.borrow().as_deref());
+        let draft = git::Draft {
+            id: &id,
+            rel: &p.path,
+            content: p.content.as_deref(),
+            patch: p.patch.as_deref(),
+            reason: &p.reason,
+            author: &author,
+        };
+        let status = git::propose(src, &config::hoard_home().join("worktrees"), &draft)?;
+        let row = Proposal {
+            id: id.clone(),
+            source: src.name.clone(),
+            path: p.path.clone(),
+            reason: p.reason.clone(),
+            author,
+            status: status.into(),
+            created_at: 0,
+        };
+        db(self.store.insert_proposal(src, &row))
+            .map_err(|e| format!("{e} (git branch proposal/{id} was created)"))?;
+        Ok(Proposed {
+            id,
+            applied: status == "applied",
+        })
+    }
+
+    fn set_client(&self, name: &str) {
+        *self.client.borrow_mut() = Some(name.to_string());
+    }
+
     fn caps(&self) -> Caps {
-        // git flips to true with `history` (plan 3.2).
         Caps {
-            git: false,
+            git: git::available(),
             fs: true,
         }
+    }
+}
+
+/// `hoard review`: approve and reject are CLI-only, so agents cannot pass their own proposals.
+impl Services {
+    /// Open and conflicting proposals, oldest first.
+    pub fn proposals(&self) -> Result<Vec<Proposal>, String> {
+        db(self.store.pending_proposals())
+    }
+
+    fn proposal(&self, id: &str) -> Result<(Proposal, Source), String> {
+        let id = git::proposal_id(id).ok_or_else(|| format!("{id:?} is not a proposal id"))?;
+        let p = db(self.store.proposal(&id))?.ok_or_else(|| format!("no proposal {id}"))?;
+        let src = self.known(&p.source)?.clone();
+        Ok((p, src))
+    }
+
+    fn pending(&self, id: &str) -> Result<(Proposal, Source), String> {
+        let (p, src) = self.proposal(id)?;
+        if !matches!(p.status.as_str(), "open" | "conflict") {
+            return Err(format!("proposal {} is already {}", p.id, p.status));
+        }
+        Ok((p, src))
+    }
+
+    /// The proposal row and `git diff <default>...proposal/<id>`.
+    pub fn proposal_diff(&self, id: &str) -> Result<(Proposal, String), String> {
+        let (p, src) = self.proposal(id)?;
+        let diff = git::diff(Path::new(&src.root), &p.id)?;
+        Ok((p, diff))
+    }
+
+    /// Merges the proposal into the default branch, then re-indexes the file here if this
+    /// process can become the indexer (else the running indexer's watcher picks it up).
+    /// A conflict aborts the merge, keeps the branch and marks it `conflict` (an `Err`).
+    pub fn approve(&mut self, id: &str) -> Result<String, String> {
+        let (p, src) = self.pending(id)?;
+        match git::merge(Path::new(&src.root), &p.id)? {
+            git::Merged::Conflict(why) => {
+                db(self.store.set_proposal_status(&p.id, "conflict"))?;
+                Err(format!(
+                    "conflict: kept branch proposal/{} (status conflict); resolve it there and approve again.\n{why}",
+                    p.id
+                ))
+            }
+            git::Merged::Done => {
+                db(self.store.set_proposal_status(&p.id, "approved"))?;
+                let Some(_lock) = indexer::try_lock()? else {
+                    return Ok(format!(
+                        "approved {}: merged into [{}] {}; the running indexer picks it up",
+                        p.id, src.name, p.path
+                    ));
+                };
+                self.refresh(&src.name, std::slice::from_ref(&p.path))?;
+                Ok(format!(
+                    "approved {}: merged into [{}] {} and indexed",
+                    p.id, src.name, p.path
+                ))
+            }
+        }
+    }
+
+    /// Deletes the proposal branch; the row stays as `rejected`.
+    pub fn reject(&self, id: &str) -> Result<(), String> {
+        let (p, src) = self.pending(id)?;
+        git::delete_branch(Path::new(&src.root), &p.id)?;
+        db(self.store.set_proposal_status(&p.id, "rejected"))
     }
 }
 

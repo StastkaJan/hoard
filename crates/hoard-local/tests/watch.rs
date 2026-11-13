@@ -176,10 +176,11 @@ fn one_mcp_process_indexes_and_another_takes_over_when_it_dies() {
         "protocolVersion": "2025-11-25", "capabilities": {},
         "clientInfo": { "name": "test", "version": "0" } } });
 
+    // `hoard mcp` adds the auto-created `kb` source to the watched roots.
     let mut a = Proc::spawn(home.path(), &["mcp"]);
     let mut b = Proc::spawn(home.path(), &["mcp"]);
     a.rpc(init.clone());
-    a.wait_stderr("watch: 1 source(s)");
+    a.wait_stderr("watch: 2 source(s)");
     b.rpc(init.clone());
     assert!(b.search("alpha_one").contains("lib.rs"));
     assert!(!b.stderr().contains("indexer:"), "{}", b.stderr());
@@ -191,7 +192,7 @@ fn one_mcp_process_indexes_and_another_takes_over_when_it_dies() {
         b.rpc(init.clone());
         b.stderr().contains("indexer: holding lock")
     });
-    b.wait_stderr("watch: 1 source(s)");
+    b.wait_stderr("watch: 2 source(s)");
     std::fs::write(root.join("new.rs"), "fn zebra_quux() {}\n").unwrap();
     within(Duration::from_secs(5), || {
         b.search("zebra_quux").contains("new.rs")

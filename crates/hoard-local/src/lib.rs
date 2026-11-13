@@ -3,6 +3,7 @@
 pub mod compose;
 pub mod config;
 pub mod embed;
+pub mod git;
 pub mod guard;
 pub mod indexer;
 pub mod ingest;

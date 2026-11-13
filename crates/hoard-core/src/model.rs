@@ -108,3 +108,18 @@ pub struct Note {
     /// Source-relative paths, or `[[key]]` (lowercased title or stem) for wiki links.
     pub links: Vec<String>,
 }
+
+/// An agent proposal awaiting (or past) human review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proposal {
+    /// ULID; the git branch is `proposal/<id>`.
+    pub id: String,
+    pub source: String,
+    pub path: String,
+    pub reason: String,
+    pub author: String,
+    /// `open`, `approved`, `rejected`, `applied` or `conflict`.
+    pub status: String,
+    /// Unix seconds.
+    pub created_at: i64,
+}

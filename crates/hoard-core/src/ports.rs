@@ -6,7 +6,7 @@ use crate::rank::FileHits;
 /// What the host can do; tools are listed from this, never from "which host is this".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caps {
-    /// git log/blame available (gates `history` once it exists).
+    /// `git` runs on this host (gates `history` and `propose`).
     pub git: bool,
     /// Source roots are on this host's disk.
     pub fs: bool,
@@ -60,6 +60,51 @@ pub struct NoteHit {
     pub note: Note,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    /// Full hash; all zeros for lines not committed yet.
+    pub hash: String,
+    pub author: String,
+    /// `YYYY-MM-DD`, in the author's time zone.
+    pub date: String,
+    pub subject: String,
+}
+
+/// Lines `start..=end` (1-based) last changed by `commit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlameRun {
+    pub start: u32,
+    pub end: u32,
+    pub commit: Commit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct History {
+    /// Newest first.
+    pub log: Vec<Commit>,
+    /// Empty unless a line range was asked for.
+    pub blame: Vec<BlameRun>,
+}
+
+/// An agent-written note or note edit; checked by `notes::proposal_path` and the MCP layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposeParams {
+    pub source: String,
+    /// Source-relative, `/`-separated, normalised `.md` path.
+    pub path: String,
+    /// Exactly one of `content` (whole new file) and `patch` (unified diff) is set.
+    pub content: Option<String>,
+    pub patch: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proposed {
+    pub id: String,
+    /// Committed straight to the default branch (`auto_approve` source).
+    pub applied: bool,
+}
+
 // cf-adapt(CF2): no Send bound because Workers futures are !Send. Remove: add `+ Send` to the futures (`-> impl Future<Output = ..> + Send`) and use the multi-thread runtime.
 #[allow(async_fn_in_trait)]
 pub trait Backend {
@@ -102,6 +147,19 @@ pub trait Backend {
     async fn backlinks(&self, source: &str, path: &str) -> Result<Vec<String>, String>;
     /// Every `type: skill` and `type: tone` note, ordered by source and path.
     async fn prompt_notes(&self) -> Result<Vec<NoteHit>, String>;
+    /// git log of an indexed file (at most `limit`) and, with `lines` (1-based inclusive),
+    /// its blame runs. Only called when `caps().git`.
+    async fn history(
+        &self,
+        source: &str,
+        path: &str,
+        lines: Option<(u32, u32)>,
+        limit: usize,
+    ) -> Result<History, String>;
+    /// Holds `p` aside for human review (or commits it, on `auto_approve` sources).
+    async fn propose(&self, p: &ProposeParams) -> Result<Proposed, String>;
+    /// `clientInfo.name` from MCP `initialize`: the author of later proposals.
+    fn set_client(&self, name: &str);
     fn caps(&self) -> Caps;
 }
 

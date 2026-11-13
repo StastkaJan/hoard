@@ -14,9 +14,11 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0002_porter.sql"),
     include_str!("0003_symbols.sql"),
     include_str!("0004_notes.sql"),
+    include_str!("0005_proposals.sql"),
 ];
 
 mod notes;
+mod proposals;
 mod symbols;
 mod vector;
 

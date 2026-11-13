@@ -1,6 +1,6 @@
 //! `read` path guard: only indexed, real files inside a source root, never secrets.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use hoard_core::model::SourceKind;
 use hoard_core::secrets::{is_secret_path, redact};
@@ -25,29 +25,7 @@ pub fn read(
     indexed: impl Fn(&str) -> Result<bool, String>,
 ) -> Result<String, String> {
     let refuse = |why: &str| Err(format!("refused {rel:?}: {why}"));
-    let p = Path::new(rel);
-    if rel.is_empty()
-        || p.components()
-            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
-    {
-        return refuse("want a path relative to the source root");
-    }
-    let root = dunce::canonicalize(root).map_err(|e| format!("source root {root}: {e}"))?;
-    // One message for missing and outside, so `read` cannot probe for files beyond the root.
-    const NO_FILE: &str = "no such file inside the source root";
-    let Ok(target) = dunce::canonicalize(root.join(p)) else {
-        return refuse(NO_FILE);
-    };
-    // Path::strip_prefix is component-wise: `/a/b` does not contain `/a/bc`.
-    let Ok(inside) = target.strip_prefix(&root) else {
-        return refuse(NO_FILE);
-    };
-    let inside = inside.to_string_lossy().replace('\\', "/");
-    // The walker decides what may be served; the disk checks above still run because the
-    // file may have changed (e.g. become a symlink) since it was indexed.
-    if !indexed(&inside)? {
-        return refuse(NO_FILE);
-    }
+    let (target, inside) = resolve(root, rel, indexed)?;
     if is_secret_path(rel) || is_secret_path(&inside) {
         return refuse("secret file");
     }
@@ -79,6 +57,70 @@ pub fn read(
     }
     let e = (e as usize).min(lines.len());
     Ok(lines[s as usize - 1..e].join("\n") + "\n")
+}
+
+/// Canonical `root/rel` and its stored form (root-relative, `/`-separated), if it is a file
+/// `indexed` knows inside the canonical root: refuses absolute paths and anything that
+/// resolves (via `..` or symlinks) outside the root, with one message for missing and
+/// outside so callers cannot probe beyond the root.
+pub fn resolve(
+    root: &str,
+    rel: &str,
+    indexed: impl Fn(&str) -> Result<bool, String>,
+) -> Result<(PathBuf, String), String> {
+    let refuse = |why: &str| Err(format!("refused {rel:?}: {why}"));
+    let p = Path::new(rel);
+    if rel.is_empty()
+        || p.components()
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        return refuse("want a path relative to the source root");
+    }
+    let root = dunce::canonicalize(root).map_err(|e| format!("source root {root}: {e}"))?;
+    // One message for missing and outside, so `read` cannot probe for files beyond the root.
+    const NO_FILE: &str = "no such file inside the source root";
+    let Ok(target) = dunce::canonicalize(root.join(p)) else {
+        return refuse(NO_FILE);
+    };
+    // Path::strip_prefix is component-wise: `/a/b` does not contain `/a/bc`.
+    let Ok(inside) = target.strip_prefix(&root) else {
+        return refuse(NO_FILE);
+    };
+    let inside = inside.to_string_lossy().replace('\\', "/");
+    // The walker decides what may be served; the disk checks above still run because the
+    // file may have changed (e.g. become a symlink) since it was indexed.
+    if !indexed(&inside)? {
+        return refuse(NO_FILE);
+    }
+    Ok((target, inside))
+}
+
+/// Where a proposal may write `root/rel` (`rel` already passed `notes::proposal_path`):
+/// the file itself if it exists, else its deepest existing ancestor, must resolve inside
+/// the canonical root, so neither `..` nor a symlink (dangling ones included) escapes it.
+pub fn write_target(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let refuse = |why: &str| Err(format!("refused {rel:?}: {why}"));
+    let root = dunce::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let target = root.join(rel);
+    let mut probe = target.as_path();
+    loop {
+        if std::fs::symlink_metadata(probe).is_ok() {
+            let Ok(real) = dunce::canonicalize(probe) else {
+                return refuse("dangling symlink");
+            };
+            if real.strip_prefix(&root).is_err() {
+                return refuse("resolves outside the source root");
+            }
+            if probe == target && !real.is_file() {
+                return refuse("not a file");
+            }
+            return Ok(target);
+        }
+        probe = match probe.parent() {
+            Some(p) => p,
+            None => return refuse("no existing ancestor"),
+        };
+    }
 }
 
 #[cfg(test)]
@@ -203,6 +245,40 @@ mod tests {
             rd(&f.root, "link.txt", None, None),
             "inside the source root",
         );
+    }
+
+    #[test]
+    fn write_target_allows_new_files_inside_only() {
+        let f = fixture();
+        let root = Path::new(&f.root);
+        let canon = dunce::canonicalize(root).unwrap();
+        assert_eq!(
+            write_target(root, "new/deep/n.md").unwrap(),
+            canon.join("new/deep/n.md")
+        );
+        assert!(write_target(root, "a.txt").is_ok());
+        let e = write_target(root, "sub").unwrap_err();
+        assert!(e.contains("not a file"), "{e}");
+        // Directory symlink to outside, and a dangling one.
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&f.base, root.join("out"))
+            .and_then(|()| std::os::unix::fs::symlink(f.base.join("gone"), root.join("dang")));
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(&f.base, root.join("out")).and_then(|()| {
+            std::os::windows::fs::symlink_file(f.base.join("gone.md"), root.join("dang.md"))
+        });
+        if let Err(e) = made {
+            eprintln!("skip symlink part: cannot create symlinks here ({e})");
+            return;
+        }
+        let e = write_target(root, "out/new/n.md").unwrap_err();
+        assert!(e.contains("outside the source root"), "{e}");
+        #[cfg(unix)]
+        let dang = "dang/n.md";
+        #[cfg(windows)]
+        let dang = "dang.md";
+        let e = write_target(root, dang).unwrap_err();
+        assert!(e.contains("dangling"), "{e}");
     }
 
     #[test]

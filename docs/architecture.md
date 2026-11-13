@@ -44,7 +44,7 @@ crates/
       symbols.rs         tree-sitter tag queries → defs/refs; repo map ranking
     embed/               local ONNX, ollama, openai-compatible, none  (impl core::Embedder)
     store/               rusqlite (bundled, FTS5) + sqlite-vec; schema, migrations (impl core::Index)
-    git/                 log/blame; KB proposals (branch, worktree, commit, merge) — shells out to `git`
+    git.rs               log/blame; KB proposals (branch, worktree, commit, merge) — shells out to `git`
     guard.rs             realpath + prefix check against source roots
     remote.rs            push/pull client (HTTPS, admin token); works against any remote
     surfaces/            cli.rs (clap), mcp_stdio.rs, http.rs (axum: /mcp, /api, /; `--public` adds /sync/* + public_host check)

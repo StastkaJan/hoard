@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::model::{SourceKind, Symbol};
 use crate::notes::{self, Prompt};
-use crate::ports::{Backend, Caps, SearchParams};
+use crate::ports::{Backend, Caps, History, ProposeParams, SearchParams};
 use crate::rank::FileHits;
 
 /// Handshake-based revisions this server speaks, newest first.
@@ -34,6 +34,8 @@ const MAP_TOKENS: usize = 1500;
 const OUTLINE_TOKENS: usize = 4000;
 /// Most of a note body `prompts/get` returns (~8k tokens).
 const PROMPT_CHARS: usize = 32_000;
+const MAX_HISTORY: u64 = 50;
+const MAX_REASON_BYTES: usize = 4096;
 
 type RpcResult = Result<Value, (i64, String)>;
 
@@ -63,7 +65,7 @@ pub async fn handle(b: &impl Backend, msg: &str) -> Option<String> {
     let id = id?; // notifications (`notifications/initialized`, `…/cancelled`) need no answer
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
     let out = match method {
-        "initialize" => initialize(&params),
+        "initialize" => initialize(b, &params),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools(b.caps()) })),
         "tools/call" => call(b, params).await,
@@ -81,7 +83,10 @@ fn error(id: Value, code: i64, message: &str) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }).to_string()
 }
 
-fn initialize(params: &Value) -> RpcResult {
+fn initialize(b: &impl Backend, params: &Value) -> RpcResult {
+    if let Some(name) = params.pointer("/clientInfo/name").and_then(Value::as_str) {
+        b.set_client(name);
+    }
     let asked = params
         .get("protocolVersion")
         .and_then(Value::as_str)
@@ -97,9 +102,9 @@ fn initialize(params: &Value) -> RpcResult {
     }))
 }
 
-/// Tool definitions this host can serve. Nothing is gated yet; `history` will need `caps.git`.
-fn tools(_caps: Caps) -> Value {
-    json!([
+/// Tool definitions this host can serve: `history` and `propose` need `caps.git`.
+fn tools(caps: Caps) -> Value {
+    let mut tools = json!([
         {
             "name": "search",
             "description": "Search code and notes of all registered sources (keyword, identifier and, when embeddings are on, meaning). Use it first to find where something is defined, handled or explained; then `read` for more lines. Each hit is `[source] path:start-end symbol` followed by a snippet. Example: {\"query\": \"where is parse_args handled\"}",
@@ -190,7 +195,52 @@ fn tools(_caps: Caps) -> Value {
             "description": "List registered sources with kind, root and index counts, and the tone guides (MCP prompts `tone/<name>`) for writing texts. Use it to learn source names for `search` and `read`, to check whether anything is indexed, or to pick a tone. Example: {}",
             "inputSchema": { "type": "object", "additionalProperties": false }
         }
-    ])
+    ]);
+    if caps.git {
+        let list = tools.as_array_mut().expect("array");
+        let [history, propose] = git_tools();
+        // Spec order: ... outline, history, note, propose, sources.
+        list.insert(5, history);
+        list.insert(7, propose);
+    }
+    tools
+}
+
+fn git_tools() -> [Value; 2] {
+    [
+        json!({
+            "name": "history",
+            "description": "git history of an indexed file: the last commits touching it (hash, date, author, subject) and, with start/end, who last changed each run of lines (blame). Use it to learn why code looks the way it does, or who to ask. Only for sources that are git repositories. Example: {\"source\": \"my-app\", \"path\": \"src/main.rs\", \"start\": 10, \"end\": 40}",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Source name, as shown by `sources`" },
+                    "path": { "type": "string", "description": "Relative to the source root, e.g. src/main.rs" },
+                    "start": { "type": "integer", "minimum": 1, "description": "First line to blame (1-based); at most 400 lines per call" },
+                    "end": { "type": "integer", "minimum": 1, "description": "Last line to blame (inclusive); default start" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_HISTORY, "description": "Max commits, default 10" }
+                },
+                "required": ["source", "path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "propose",
+            "description": "Propose a new or updated markdown note: a note, decision, gotcha, how-to or tone guide you learned while working. Proposals are reviewed by a human (`hoard review`) before they land; until then nothing on the main branch or in search changes. Send the whole file as `content`, or a unified diff as `patch`. Example: {\"path\": \"gotchas/sqlite-wal.md\", \"content\": \"---\\ntype: gotcha\\n---\\n# WAL switch races\\n...\", \"reason\": \"Found while debugging startup\"}",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "A writable knowledge source; default kb (Hoard's own knowledge base)" },
+                    "path": { "type": "string", "description": "Relative .md path inside the source, e.g. decisions/use-sqlite.md" },
+                    "content": { "type": "string", "description": "The whole new file (max 256 KB)" },
+                    "patch": { "type": "string", "description": "Unified diff against the current file, instead of content; paths relative to the source root" },
+                    "reason": { "type": "string", "description": "Why: what you learned or what was wrong; shown to the reviewer and kept in git history" }
+                },
+                "required": ["path", "reason"],
+                "additionalProperties": false
+            }
+        }),
+    ]
 }
 
 #[derive(Deserialize)]
@@ -212,6 +262,8 @@ async fn call(b: &impl Backend, params: Value) -> RpcResult {
         "references" => references(b, args).await,
         "outline" => outline(b, args).await,
         "note" => note(b, args).await,
+        "history" if b.caps().git => history(b, args).await,
+        "propose" if b.caps().git => propose(b, args).await,
         other => return Err((INVALID_PARAMS, format!("unknown tool: {other}"))),
     };
     // Tool failures go to the model as results so it can correct itself.
@@ -461,6 +513,120 @@ async fn note(b: &impl Backend, args: Value) -> Result<String, String> {
     Ok(out)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryArgs {
+    source: String,
+    path: String,
+    start: Option<u32>,
+    end: Option<u32>,
+    limit: Option<u64>,
+}
+
+async fn history(b: &impl Backend, args: Value) -> Result<String, String> {
+    let a: HistoryArgs = parse("history", args)?;
+    // Stored paths use `/`; accept `\` as `read` does.
+    let path = a.path.replace('\\', "/");
+    let lines = match (a.start, a.end) {
+        (None, None) => None,
+        (s, e) => {
+            let s = s.unwrap_or(1);
+            let e = e.unwrap_or(s);
+            if s == 0 || e < s {
+                return Err(format!("history: bad range {s}-{e}"));
+            }
+            if (e - s) as usize >= READ_LINES {
+                return Err(format!("history: blame at most {READ_LINES} lines at once"));
+            }
+            Some((s, e))
+        }
+    };
+    let limit = a.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_HISTORY) as usize;
+    let h = b.history(&a.source, &path, lines, limit).await?;
+    Ok(format_history(&a.source, &path, lines, &h))
+}
+
+fn format_history(source: &str, path: &str, lines: Option<(u32, u32)>, h: &History) -> String {
+    let line = |c: &crate::ports::Commit| {
+        let hash: String = c.hash.chars().take(8).collect();
+        format!("{hash} {} {}: {}", c.date, c.author, c.subject)
+    };
+    let mut out = if h.log.is_empty() {
+        format!("[{source}] {path}: no commits touch this file (untracked or new)")
+    } else {
+        format!(
+            "[{source}] {path}: last {} commits, newest first",
+            h.log.len()
+        )
+    };
+    for c in &h.log {
+        out += &format!("\n{}", line(c));
+    }
+    if let Some((s, e)) = lines {
+        out += &format!("\n\nblame {s}-{e}:");
+        for r in &h.blame {
+            let span = if r.start == r.end {
+                r.start.to_string()
+            } else {
+                format!("{}-{}", r.start, r.end)
+            };
+            out += &format!("\n{span} {}", line(&r.commit));
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposeArgs {
+    source: Option<String>,
+    path: String,
+    content: Option<String>,
+    patch: Option<String>,
+    reason: String,
+}
+
+async fn propose(b: &impl Backend, args: Value) -> Result<String, String> {
+    let a: ProposeArgs = parse("propose", args)?;
+    let path = notes::proposal_path(&a.path).map_err(|e| format!("propose: {e}"))?;
+    let reason = a.reason.trim();
+    if reason.is_empty() || reason.len() > MAX_REASON_BYTES {
+        return Err(format!(
+            "propose: give a reason (1 to {MAX_REASON_BYTES} bytes)"
+        ));
+    }
+    let body = match (&a.content, &a.patch) {
+        (Some(c), None) => c,
+        (None, Some(p)) => p,
+        _ => return Err("propose: pass exactly one of content and patch".into()),
+    };
+    if body.len() > notes::MAX_PROPOSAL_BYTES {
+        return Err(format!(
+            "propose: larger than {} KB",
+            notes::MAX_PROPOSAL_BYTES / 1024
+        ));
+    }
+    let p = ProposeParams {
+        source: a.source.unwrap_or_else(|| "kb".into()),
+        path,
+        content: a.content,
+        patch: a.patch,
+        reason: reason.into(),
+    };
+    let r = b.propose(&p).await?;
+    Ok(if r.applied {
+        format!(
+            "Committed [{}] {} to the default branch (auto_approve source; proposal {}). It is searchable once re-indexed.",
+            p.source, p.path, r.id
+        )
+    } else {
+        format!(
+            "Proposal {} for [{}] {} is waiting for human review (`hoard review show {}`). Nothing on the main branch or in search changes until it is approved.",
+            r.id, p.source, p.path, r.id
+        )
+    })
+}
+
 async fn prompt_list(b: &impl Backend) -> RpcResult {
     let notes = b.prompt_notes().await.map_err(|e| (INTERNAL_ERROR, e))?;
     let list: Vec<Value> = notes::prompts(&notes)
@@ -687,6 +853,8 @@ mod tests {
     struct Fake {
         indexed: bool,
         indexing: bool,
+        git: bool,
+        client: std::cell::RefCell<Option<String>>,
     }
 
     impl Backend for Fake {
@@ -841,9 +1009,56 @@ mod tests {
                 ),
             ])
         }
+        async fn history(
+            &self,
+            _source: &str,
+            _path: &str,
+            lines: Option<(u32, u32)>,
+            limit: usize,
+        ) -> Result<History, String> {
+            let c = |s: &str| crate::ports::Commit {
+                hash: format!("{s}0123456789abcdef"),
+                author: "Ann".into(),
+                date: "2026-11-13".into(),
+                subject: format!("subject {s} limit {limit}"),
+            };
+            Ok(History {
+                log: vec![c("aaaa"), c("bbbb")],
+                blame: lines
+                    .map(|(s, e)| {
+                        vec![
+                            crate::ports::BlameRun {
+                                start: s,
+                                end: s,
+                                commit: c("aaaa"),
+                            },
+                            crate::ports::BlameRun {
+                                start: s + 1,
+                                end: e,
+                                commit: c("bbbb"),
+                            },
+                        ]
+                    })
+                    .unwrap_or_default(),
+            })
+        }
+        async fn propose(&self, p: &ProposeParams) -> Result<crate::ports::Proposed, String> {
+            Ok(crate::ports::Proposed {
+                id: format!(
+                    "{}:{}:{}",
+                    self.client.borrow().as_deref().unwrap_or("-"),
+                    p.path,
+                    p.content.is_some()
+                ),
+                applied: p.source == "auto",
+            })
+        }
+        fn set_client(&self, name: &str) {
+            *self.client.borrow_mut() = Some(name.into());
+        }
         fn caps(&self) -> Caps {
             Caps {
-                git: false,
+                git: self.git,
                 fs: true,
             }
         }
@@ -940,6 +1155,129 @@ mod tests {
         for t in r["result"]["tools"].as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object");
             assert!(t["description"].as_str().unwrap().contains("Example"));
+        }
+        // Not listed, so not callable either.
+        let r = rpc(req(
+            "tools/call",
+            json!({ "name": "history", "arguments": { "source": "app", "path": "a" } }),
+        ));
+        assert_eq!(r["error"]["code"], INVALID_PARAMS);
+    }
+
+    fn git_fake() -> Fake {
+        Fake {
+            indexed: true,
+            git: true,
+            ..Fake::default()
+        }
+    }
+
+    #[test]
+    fn git_caps_add_history_and_propose() {
+        let r = rpc_with(&git_fake(), req("tools/list", json!({}))).unwrap();
+        let tools = r["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "search",
+                "read",
+                "symbol",
+                "references",
+                "outline",
+                "history",
+                "note",
+                "propose",
+                "sources"
+            ]
+        );
+        let propose = tools[7]["description"].as_str().unwrap();
+        assert!(propose.contains("reviewed by a human") && propose.contains("tone guide"));
+    }
+
+    #[test]
+    fn history_formats_log_and_blame() {
+        let b = git_fake();
+        let (t, err) = call_tool(
+            &b,
+            "history",
+            json!({ "source": "app", "path": r"src\a.rs", "start": 3, "end": 6, "limit": 99 }),
+        );
+        assert!(!err, "{t}");
+        assert_eq!(
+            t,
+            "[app] src/a.rs: last 2 commits, newest first\n\
+             aaaa0123 2026-11-13 Ann: subject aaaa limit 50\n\
+             bbbb0123 2026-11-13 Ann: subject bbbb limit 50\n\n\
+             blame 3-6:\n\
+             3 aaaa0123 2026-11-13 Ann: subject aaaa limit 50\n\
+             4-6 bbbb0123 2026-11-13 Ann: subject bbbb limit 50"
+        );
+        let (t, _) = call_tool(&b, "history", json!({ "source": "app", "path": "a" }));
+        assert!(!t.contains("blame") && t.contains("limit 10"), "{t}");
+        for (s, e) in [(5, 4), (0, 1), (1, 401)] {
+            let (t, err) = call_tool(
+                &b,
+                "history",
+                json!({ "source": "app", "path": "a", "start": s, "end": e }),
+            );
+            assert!(err && t.starts_with("history:"), "{t}");
+        }
+    }
+
+    #[test]
+    fn propose_checks_args_and_uses_client_name() {
+        let b = git_fake();
+        rpc_with(
+            &b,
+            req(
+                "initialize",
+                json!({ "protocolVersion": "2025-06-18", "clientInfo": { "name": "claude-code" } }),
+            ),
+        );
+        let (t, err) = call_tool(
+            &b,
+            "propose",
+            json!({ "path": r"tones\press.md", "content": "x", "reason": " why " }),
+        );
+        assert!(!err, "{t}");
+        assert!(
+            t.contains("Proposal claude-code:tones/press.md:true for [kb]")
+                && t.contains("human review"),
+            "{t}"
+        );
+        let (t, _) = call_tool(
+            &b,
+            "propose",
+            json!({ "source": "auto", "path": "a.md", "patch": "p", "reason": "r" }),
+        );
+        assert!(t.starts_with("Committed [auto] a.md"), "{t}");
+        let big = "x".repeat(notes::MAX_PROPOSAL_BYTES + 1);
+        for (args, why) in [
+            (
+                json!({ "path": "../a.md", "content": "x", "reason": "r" }),
+                "refused path",
+            ),
+            (
+                json!({ "path": "a.txt", "content": "x", "reason": "r" }),
+                ".md",
+            ),
+            (json!({ "path": "a.md", "reason": "r" }), "exactly one"),
+            (
+                json!({ "path": "a.md", "content": "x", "patch": "p", "reason": "r" }),
+                "exactly one",
+            ),
+            (
+                json!({ "path": "a.md", "content": "x", "reason": "  " }),
+                "reason",
+            ),
+            (
+                json!({ "path": "a.md", "content": big, "reason": "r" }),
+                "256 KB",
+            ),
+        ] {
+            let (t, err) = call_tool(&b, "propose", args);
+            assert!(err && t.contains(why), "{why}: {t}");
         }
     }
 

@@ -67,6 +67,11 @@ enum Command {
     },
     /// Serve MCP over stdio (for agents: `claude mcp add hoard -- hoard mcp`)
     Mcp,
+    /// Review agent proposals (default: list the open ones)
+    Review {
+        #[command(subcommand)]
+        action: Option<Review>,
+    },
     /// Score search against the eval set (Recall@5, MRR)
     Eval {
         #[arg(long, default_value = "eval/queries.yaml")]
@@ -75,6 +80,18 @@ enum Command {
         #[arg(long, default_value = "hybrid", value_parser = ["bm25", "vector", "hybrid"])]
         mode: String,
     },
+}
+
+#[derive(Subcommand)]
+enum Review {
+    /// Open and conflicting proposals
+    List,
+    /// A proposal's diff against the default branch
+    Show { id: String },
+    /// Merge into the default branch and index it
+    Approve { id: String },
+    /// Delete the proposal branch
+    Reject { id: String },
 }
 
 fn main() -> ExitCode {
@@ -114,9 +131,10 @@ fn main() -> ExitCode {
             };
             print_hits(&svc.search(&query, &opts, k)?, json)
         }),
-        Command::Mcp => {
-            Services::local().and_then(|svc| hoard_local::surfaces::mcp_stdio::run(&svc))
-        }
+        Command::Mcp => hoard_local::git::ensure_kb(&config::hoard_home())
+            .and_then(|()| Services::local())
+            .and_then(|svc| hoard_local::surfaces::mcp_stdio::run(&svc)),
+        Command::Review { action } => Services::local().and_then(|svc| review(svc, action)),
         Command::Eval { file, mode } => run_eval(
             &file,
             match mode.as_str() {
@@ -174,6 +192,55 @@ fn index(name: Option<String>, watch: bool) -> Result<(), String> {
         eprintln!("error: {e}");
     }
     indexer::watch(&mut svc, &Vec::from_iter(name))
+}
+
+/// Proposal text is agent-written: drop control characters (terminal escapes) except newline/tab.
+fn clean(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+fn review(mut svc: Services, action: Option<Review>) -> Result<(), String> {
+    match action.unwrap_or(Review::List) {
+        Review::List => {
+            let list = svc.proposals()?;
+            if list.is_empty() {
+                println!("no open proposals");
+            }
+            for p in list {
+                let why = p.reason.lines().next().unwrap_or("");
+                println!(
+                    "{}  {:8}  [{}] {}  by {}: {}",
+                    p.id,
+                    p.status,
+                    p.source,
+                    clean(&p.path),
+                    clean(&p.author),
+                    clean(why)
+                );
+            }
+        }
+        Review::Show { id } => {
+            let (p, diff) = svc.proposal_diff(&id)?;
+            println!(
+                "{} {} [{}] {} by {}\n{}\n",
+                p.id,
+                p.status,
+                p.source,
+                clean(&p.path),
+                clean(&p.author),
+                clean(&p.reason)
+            );
+            print!("{}", clean(&diff));
+        }
+        Review::Approve { id } => println!("{}", svc.approve(&id)?),
+        Review::Reject { id } => {
+            svc.reject(&id)?;
+            println!("rejected {id}");
+        }
+    }
+    Ok(())
 }
 
 fn print_sources(svc: &Services) -> Result<(), String> {

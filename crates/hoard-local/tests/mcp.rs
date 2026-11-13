@@ -142,13 +142,24 @@ fn initialize_list_search_read() {
             "symbol",
             "references",
             "outline",
+            "history",
             "note",
+            "propose",
             "sources"
         ]
     );
 
     let (t, err) = text(&r[2]);
     assert!(!err, "{t}");
+    // The auto-created, empty `kb` source may still be in its first index.
+    let t = t
+        .split_once(
+            "
+
+",
+        )
+        .filter(|_| t.starts_with("partial"))
+        .map_or(t, |(_, hits)| hits);
     assert!(t.starts_with("[app] src/lib.rs:"), "{t}");
     assert!(t.contains("parse_args"), "{t}");
 
