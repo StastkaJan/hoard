@@ -73,7 +73,17 @@ enum Command {
         /// 0 picks a free port
         #[arg(long, default_value_t = 7777)]
         port: u16,
+        /// Serve as a remote behind a TLS proxy: `[serve]` host and tokens, plus /sync/*
+        #[arg(long)]
+        public: bool,
+        /// Listen address with --public
+        #[arg(long, default_value = "0.0.0.0:7777", requires = "public")]
+        bind: String,
     },
+    /// Send push = true sources to the [remote]
+    Push { name: Option<String> },
+    /// Apply proposals approved on the [remote] to git here, then push
+    Pull,
     /// Review agent proposals (default: list the open ones)
     Review {
         #[command(subcommand)]
@@ -141,8 +151,16 @@ fn main() -> ExitCode {
         Command::Mcp => hoard_local::git::ensure_kb(&config::hoard_home())
             .and_then(|()| Services::local())
             .and_then(|svc| hoard_local::surfaces::mcp_stdio::run(&svc)),
-        Command::Serve { port } => hoard_local::git::ensure_kb(&config::hoard_home())
-            .and_then(|()| hoard_local::surfaces::http::serve(port)),
+        Command::Serve { port, public, bind } => hoard_local::git::ensure_kb(&config::hoard_home())
+            .and_then(|()| match public {
+                true => hoard_local::surfaces::http::serve_public(&bind),
+                false => hoard_local::surfaces::http::serve(port),
+            }),
+        Command::Push { name } => Config::load(&cfg_path).and_then(|cfg| {
+            hoard_local::remote::push(&mut Services::local()?, &cfg, name.as_deref())
+        }),
+        Command::Pull => Config::load(&cfg_path)
+            .and_then(|cfg| hoard_local::remote::pull(&mut Services::local()?, &cfg)),
         Command::Review { action } => Services::local().and_then(|svc| review(svc, action)),
         Command::Eval { file, mode } => run_eval(
             &file,

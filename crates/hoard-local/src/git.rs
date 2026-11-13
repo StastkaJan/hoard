@@ -501,7 +501,7 @@ pub enum Merged {
     Conflict(String),
 }
 
-fn branch_exists(root: &Path, id: &str) -> bool {
+pub fn branch_exists(root: &Path, id: &str) -> bool {
     let r = format!("refs/heads/proposal/{id}");
     git(root, &["rev-parse", "-q", "--verify", &r]).is_ok()
 }
@@ -537,19 +537,7 @@ pub fn merge(root: &Path, id: &str) -> Result<Merged, String> {
     let base = default_branch(root)?;
     let branch = format!("proposal/{id}");
     if !branch_exists(root, id) {
-        let grep = format!("--grep=Hoard-Proposal: {id}");
-        let found = git(
-            root,
-            &[
-                "log",
-                "-n1",
-                "-F",
-                &grep,
-                "--format=%H",
-                &format!("refs/heads/{base}"),
-            ],
-        )?;
-        if !found.trim().is_empty() {
+        if merged(root, id)? {
             return Ok(Merged::Done);
         }
         return Err(format!(
@@ -595,6 +583,64 @@ pub fn merge(root: &Path, id: &str) -> Result<Merged, String> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// The default branch has a commit with the trailer `Hoard-Proposal: <id>`.
+pub fn merged(root: &Path, id: &str) -> Result<bool, String> {
+    let base = default_branch(root)?;
+    let grep = format!("--grep=Hoard-Proposal: {id}");
+    let found = git(
+        root,
+        &[
+            "log",
+            "-n1",
+            "-F",
+            &grep,
+            "--format=%H",
+            &format!("refs/heads/{base}"),
+        ],
+    )?;
+    Ok(!found.trim().is_empty())
+}
+
+/// Unified diff of `old` → `new` for `rel`, via `git diff --no-index` on files under `tmp`.
+pub fn diff_texts(tmp: &Path, rel: &str, old: &str, new: &str) -> Result<String, String> {
+    let dir = tmp.join(format!("diff-{}", ulid()));
+    let write = |side: &str, text: &str| {
+        let p = dir.join(side);
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&p, text))
+            .map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let out = write("a", old)
+        .and_then(|()| write("b", new))
+        .and_then(|()| {
+            Command::new("git")
+                .current_dir(&dir)
+                .args(["-c", "color.ui=never", "diff", "--no-index", "--", "a", "b"])
+                .output()
+                .map_err(|e| format!("git: {e}"))
+        });
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = out?;
+    // Exit 1 means "differs".
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return Err(format!(
+            "git diff: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (a, b) = (format!("a/{rel}"), format!("b/{rel}"));
+    Ok(text
+        .split_inclusive('\n')
+        .map(|l| {
+            match l.starts_with("diff --git ") || l.starts_with("--- ") || l.starts_with("+++ ") {
+                true => l.replace("a/a", &a).replace("b/b", &b),
+                false => l.to_string(),
+            }
+        })
+        .collect())
 }
 
 /// Deletes `proposal/<id>`; a branch already gone is fine.

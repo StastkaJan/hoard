@@ -164,6 +164,11 @@ pub trait Backend {
     async fn proposals(&self) -> Result<Vec<Proposal>, String>;
     /// A proposal and its unified diff against the default branch.
     async fn proposal_diff(&self, id: &str) -> Result<(Proposal, String), String>;
+    /// A human's decision (`hoard review`, the web UI), never an MCP tool: merges an open or
+    /// conflicting proposal into the default branch and says what happened.
+    async fn approve(&self, id: &str) -> Result<String, String>;
+    /// Drops an open or conflicting proposal; the row stays as `rejected`.
+    async fn reject(&self, id: &str) -> Result<(), String>;
     /// `clientInfo.name` from MCP `initialize`: the author of later proposals.
     fn set_client(&self, name: &str);
     fn caps(&self) -> Caps;

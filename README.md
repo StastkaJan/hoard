@@ -15,6 +15,7 @@ Works with any MCP client (Claude Code, Codex, Cursor, Cline, claude.ai). Single
 - [Spec v1](docs/spec.md) · [Architecture](docs/architecture.md) · [Plan](docs/plan.md)
 - ADRs: [0001 Rust workspace](docs/adr/0001-rust-workspace.md) · [0002 storage](docs/adr/0002-storage-sqlite-local-d1-cloud.md) · [0003 proposals](docs/adr/0003-git-proposals-for-write-back.md) · [0004 Cloudflare Worker](docs/adr/0004-cloudflare-worker-index-locally-serve-remotely.md) · [0005 web UI](docs/adr/0005-minimal-web-ui.md) · [0006 host-neutral core](docs/adr/0006-host-neutral-core-and-cf-adapt-markers.md)
 - [Portability: hosts and Cloudflare adaptations](docs/portability.md)
+- [Self-hosting a Hoard server](docs/self-host.md) (`hoard serve --public` behind Caddy, `hoard push`/`pull`)
 
 ## Planned quick start
 ```sh

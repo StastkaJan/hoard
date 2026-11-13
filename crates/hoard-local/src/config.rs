@@ -19,9 +19,57 @@ pub struct Config {
     /// Missing means keyword-only (nothing is downloaded until a provider is chosen).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed: Option<Embed>,
-    /// Tables this version does not read (`[remote]`, `[serve]`), kept on save.
+    /// Where `hoard push` / `hoard pull` go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<Remote>,
+    /// Only for `hoard serve --public`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve: Option<Serve>,
+    /// Tables this version does not read, kept on save.
     #[serde(flatten)]
     pub other: toml::Table,
+}
+
+/// `[remote]`: a `hoard serve --public` host (or, in v1.1, the Worker).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Remote {
+    pub url: String,
+    /// File holding the remote's admin token.
+    pub token_file: String,
+    /// Files per `/sync/files` request (default 50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_files: Option<usize>,
+}
+
+/// `[serve]`: `hoard serve --public` refuses to start without all three.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Serve {
+    /// The allowed `Host` header (`name` or `name:port`); the Origin must be `https://<it>`.
+    pub public_host: Option<String>,
+    /// Bearer token for `/mcp` and read-only `/api`.
+    pub mcp_token_file: Option<String>,
+    /// Bearer token that also allows `/sync/*` and approve/reject.
+    pub admin_token_file: Option<String>,
+}
+
+/// `~/x` → home + `x`; other paths unchanged.
+pub fn expand(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => std::env::home_dir().unwrap_or_default().join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+/// A secret token from `path` (trimmed); refuses a missing file or one shorter than 32 chars.
+pub fn read_token(path: &str) -> Result<String, String> {
+    let p = expand(path);
+    let t = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    match t.trim() {
+        t if t.len() >= 32 => Ok(t.to_string()),
+        _ => Err(format!("{}: token shorter than 32 characters", p.display())),
+    }
 }
 
 /// `[embed]`. Secrets never live here: `api_key_env` names the env var holding the key.
@@ -115,7 +163,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
-            "[embed]\nprovider = \"none\"\n\n[remote]\nurl = \"https://h\"\n\n[[source]]\nname = \"a\"\nroot = \"/a\"\nkind = \"code\"\n",
+            "[embed]\nprovider = \"none\"\n\n[remote]\nurl = \"https://h\"\ntoken_file = \"t\"\n\n[later]\nx = 1\n\n[[source]]\nname = \"a\"\nroot = \"/a\"\nkind = \"code\"\n",
         )
         .unwrap();
         let mut cfg = Config::load(&path).unwrap();
@@ -126,7 +174,8 @@ mod tests {
         let back = Config::load(&path).unwrap();
         assert_eq!(back.sources, cfg.sources);
         assert_eq!(back.embed.unwrap().provider, "none");
-        assert_eq!(back.other["remote"]["url"].as_str(), Some("https://h"));
+        assert_eq!(back.remote.unwrap().url, "https://h");
+        assert_eq!(back.other["later"]["x"].as_integer(), Some(1));
     }
 
     #[test]

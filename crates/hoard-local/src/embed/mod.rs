@@ -1,6 +1,7 @@
 //! Embedding providers for `[embed]`: local ONNX, Ollama, OpenAI-compatible; `none` = keyword only.
 
 mod http;
+pub(crate) use http::key_safe;
 mod local;
 
 use std::path::Path;

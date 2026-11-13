@@ -44,6 +44,16 @@ pub fn read(
     }
     // Same extraction and redaction as the indexer, so line numbers match search hits.
     let (text, _) = redact(&read::text(lang, &bytes).or_else(refuse)?);
+    line_range(text, rel, start, end)
+}
+
+/// `text`, or its 1-based inclusive `start..=end` lines.
+pub fn line_range(
+    text: String,
+    rel: &str,
+    start: Option<u32>,
+    end: Option<u32>,
+) -> Result<String, String> {
     if start.is_none() && end.is_none() {
         return Ok(text);
     }

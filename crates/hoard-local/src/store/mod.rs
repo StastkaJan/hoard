@@ -15,11 +15,13 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0003_symbols.sql"),
     include_str!("0004_notes.sql"),
     include_str!("0005_proposals.sql"),
+    include_str!("0006_file_content.sql"),
 ];
 
 mod notes;
 mod proposals;
 mod symbols;
+mod sync;
 mod vector;
 
 pub struct Store {
@@ -130,9 +132,11 @@ impl Store {
             .map(drop)
     }
 
-    /// Names of every source in the index.
+    /// Names of every source in the index whose root is on this host (not pushed here).
     pub fn source_names(&self) -> Result<Vec<String>> {
-        let mut st = self.db.prepare("SELECT name FROM source")?;
+        let mut st = self
+            .db
+            .prepare("SELECT name FROM source WHERE root != ''")?;
         st.query_map([], |r| r.get(0))?.collect()
     }
 
@@ -171,42 +175,7 @@ impl Store {
         note: Option<&Note>,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
-        let source_id: i64 = tx.query_row(
-            "SELECT id FROM source WHERE name = ?1",
-            [&file.source],
-            |r| r.get(0),
-        )?;
-        tx.execute(
-            "DELETE FROM file WHERE source_id = ?1 AND path = ?2",
-            params![source_id, file.path],
-        )?;
-        let file_id: i64 = tx.query_row(
-            "INSERT INTO file(source_id, path, lang, hash, is_test) VALUES (?1, ?2, ?3, ?4, ?5)
-             RETURNING id",
-            params![source_id, file.path, file.lang, file.hash, file.is_test],
-            |r| r.get(0),
-        )?;
-        {
-            let mut st = tx.prepare(
-                "INSERT INTO chunk(file_id, ord, kind, symbol, start_line, end_line, content)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
-            for c in chunks {
-                st.execute(params![
-                    file_id,
-                    c.ord,
-                    c.kind,
-                    c.symbol,
-                    c.start_line,
-                    c.end_line,
-                    c.content
-                ])?;
-            }
-        }
-        symbols::insert(&tx, file_id, defs, refs)?;
-        if let Some(n) = note {
-            notes::insert(&tx, file_id, n)?;
-        }
+        insert_file(&tx, file, chunks, defs, refs, note, None)?;
         tx.commit()
     }
 
@@ -329,6 +298,61 @@ impl Store {
         })?
         .collect()
     }
+}
+
+/// Replaces `file` (of an existing source) and its rows inside `tx`; `content` only for files
+/// pushed to this host.
+fn insert_file(
+    tx: &rusqlite::Transaction,
+    file: &File,
+    chunks: &[Chunk],
+    defs: &[Symbol],
+    refs: &[Ref],
+    note: Option<&Note>,
+    content: Option<&str>,
+) -> Result<()> {
+    let source_id: i64 = tx.query_row(
+        "SELECT id FROM source WHERE name = ?1",
+        [&file.source],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "DELETE FROM file WHERE source_id = ?1 AND path = ?2",
+        params![source_id, file.path],
+    )?;
+    let file_id: i64 = tx.query_row(
+        "INSERT INTO file(source_id, path, lang, hash, is_test, content)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+        params![
+            source_id,
+            file.path,
+            file.lang,
+            file.hash,
+            file.is_test,
+            content
+        ],
+        |r| r.get(0),
+    )?;
+    let mut st = tx.prepare(
+        "INSERT INTO chunk(file_id, ord, kind, symbol, start_line, end_line, content)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for c in chunks {
+        st.execute(params![
+            file_id,
+            c.ord,
+            c.kind,
+            c.symbol,
+            c.start_line,
+            c.end_line,
+            c.content
+        ])?;
+    }
+    symbols::insert(tx, file_id, defs, refs)?;
+    if let Some(n) = note {
+        notes::insert(tx, file_id, n)?;
+    }
+    Ok(())
 }
 
 /// Each term as an FTS5 string (`"` doubled), OR-ed, so no input is FTS syntax. `None` if no terms.

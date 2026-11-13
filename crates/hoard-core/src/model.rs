@@ -56,7 +56,7 @@ pub struct File {
     pub is_test: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chunk {
     /// Position in the file; neighbours are `ord ± 1`.
     pub ord: u32,
@@ -71,7 +71,7 @@ pub struct Chunk {
 pub type ChunkId = i64;
 
 /// A definition found by a tree-sitter tag query. Lines 1-based inclusive.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Symbol {
     pub name: String,
     /// `function`, `method`, `class`, `struct`, `enum`, `trait`, `interface`, `type`, `module`, …
@@ -87,7 +87,7 @@ pub struct Symbol {
 }
 
 /// A name-match reference (call site, `new X`, impl, …); not type-resolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ref {
     pub name: String,
     pub line: u32,
@@ -96,7 +96,7 @@ pub struct Ref {
 }
 
 /// A markdown file's frontmatter, title and links (`notes::parse`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     /// Frontmatter `title`, else the first `# ` heading, else the file stem.
     pub title: String,

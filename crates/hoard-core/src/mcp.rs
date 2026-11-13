@@ -1067,6 +1067,12 @@ mod tests {
         ) -> Result<(crate::model::Proposal, String), String> {
             Err(format!("no proposal {id}"))
         }
+        async fn approve(&self, id: &str) -> Result<String, String> {
+            Err(format!("no proposal {id}"))
+        }
+        async fn reject(&self, id: &str) -> Result<(), String> {
+            Err(format!("no proposal {id}"))
+        }
         fn set_client(&self, name: &str) {
             *self.client.borrow_mut() = Some(name.into());
         }

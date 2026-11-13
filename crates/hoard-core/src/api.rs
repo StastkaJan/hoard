@@ -1,5 +1,6 @@
-//! Read-only JSON API (`GET /api/*`) over `Backend`, transport-free: the host passes the path
-//! and raw query string after auth, and sends back `(status, JSON body)`.
+//! JSON API over `Backend`, transport-free: the host passes the path (and raw query string)
+//! after auth, and sends back `(status, JSON body)`. `GET /api/*` reads; `POST` is only the
+//! human's approve/reject of a proposal (the web UI).
 
 use serde_json::{Value, json};
 
@@ -34,6 +35,30 @@ pub async fn handle(b: &impl Backend, path: &str, query: &str) -> (u16, String) 
         }
         .map_err(be),
     };
+    finish(b, out).await
+}
+
+/// Answers `POST /api/proposals/<id>/approve` or `/reject`.
+pub async fn post(b: &impl Backend, path: &str) -> (u16, String) {
+    let route = path
+        .strip_prefix("/api/proposals/")
+        .and_then(|r| r.rsplit_once('/'));
+    let out = match route {
+        Some((id, "approve")) => b
+            .approve(id)
+            .await
+            .map(|m| json!({ "id": id, "status": "approved", "message": m })),
+        Some((id, "reject")) => b
+            .reject(id)
+            .await
+            .map(|()| json!({ "id": id, "status": "rejected" })),
+        _ => Err("not found".into()),
+    }
+    .map_err(be);
+    finish(b, out).await
+}
+
+async fn finish(b: &impl Backend, out: Reply) -> (u16, String) {
     let out = match out {
         Ok(v) => (200, v),
         Err((code, e)) => (code, json!({ "error": scrub(b, code, e).await })),
@@ -45,6 +70,8 @@ pub async fn handle(b: &impl Backend, path: &str, query: &str) -> (u16, String) 
 fn status(e: &str) -> u16 {
     if e.starts_with("index:") {
         500
+    } else if e.starts_with("conflict:") || e.contains(" is already ") || e.contains("meanwhile") {
+        409
     } else if e == "not found" || e.starts_with("no ") || e.contains("not indexed") {
         404
     } else {
@@ -202,7 +229,7 @@ fn proposal(p: &Proposal) -> Value {
 }
 
 /// `a=1&b=x%20y` → pairs; `+` is a space; bad escapes stay as they are.
-fn parse_query(q: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_query(q: &str) -> Vec<(String, String)> {
     q.split('&')
         .filter(|kv| !kv.is_empty())
         .map(|kv| {
@@ -258,6 +285,7 @@ mod tests {
     fn errors_map_to_status() {
         assert_eq!(status("index: disk I/O error"), 500);
         assert_eq!(status("no source named x"), 404);
+        assert_eq!(status("proposal 01X is already approved"), 409);
         assert_eq!(status("refused \"../x\": outside the source"), 400);
     }
 }

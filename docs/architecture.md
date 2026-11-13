@@ -140,6 +140,7 @@ Cloudflare items below are contained in `hoard-worker` unless tagged with a CF i
 
 ## Security (STRIDE-lite)
 - **Local HTTP** bound to `127.0.0.1`; random token in `~/.hoard/token` required for HTTP MCP + API (`hoard serve` prints `http://127.0.0.1:7777/#token=…`; the UI keeps it in `sessionStorage` and sends it as a bearer token); `Host` header must be `127.0.0.1`/`localhost` (blocks DNS rebinding).
+- **Approve/reject over HTTP** (`POST /api/proposals/<id>/approve|reject`, for the web UI) are never MCP tools; locally the one token allows them (local agents could run `hoard review` anyway), but `--public` (4.4) must require the admin token for them.
 - **Server** (`hoard serve --public`): refuses to start without `public_host` and both tokens; same two-token split as the Worker; `Host` must equal `public_host`; plain HTTP is meant to sit behind a TLS reverse proxy (Caddy, nginx) — document, do not reimplement TLS.
 - **Worker** two secrets (`wrangler secret put`): `HOARD_MCP_TOKEN` (search, read, propose) and `HOARD_ADMIN_TOKEN` (sync, approve, reject). The web UI asks for the admin token once, keeps it in `sessionStorage`, sends it as a bearer token (no cookies, so no CSRF). Cloudflare Access in front is an optional extra layer, not the auth the Worker relies on (verifying Access JWTs would need an outbound JWKS fetch). No request reads anything before auth passes.
 - **Path traversal** local: realpath + prefix of a source root. Pushed sources on any remote: paths are keys, only exact known `(source, path)` rows are readable.

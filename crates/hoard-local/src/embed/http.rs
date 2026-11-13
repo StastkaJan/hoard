@@ -12,7 +12,7 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const DOCUMENTS_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Whether a key may be sent to `url`: https, or a loopback host (a local proxy).
-fn key_safe(url: &str) -> bool {
+pub(crate) fn key_safe(url: &str) -> bool {
     let url = url.to_ascii_lowercase();
     if url.starts_with("https://") {
         return true;

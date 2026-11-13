@@ -17,6 +17,9 @@ cargo test --workspace
 step "wasm build of hoard-core (CF1)"
 cargo build -p hoard-core --target wasm32-unknown-unknown
 
+step "fitness: web UI <= 30 KB (ADR 0005)"
+size=$(cat crates/hoard-core/web/* | wc -c); echo "$size bytes"; [ "$size" -le 30720 ] || { echo "FAIL: web/ over 30 KB"; exit 1; }
+
 step "fitness: no store:: in surfaces"
 surfaces=crates/hoard-local/src/surfaces
 if [ ! -d "$surfaces" ]; then

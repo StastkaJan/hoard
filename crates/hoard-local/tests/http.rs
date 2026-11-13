@@ -174,7 +174,7 @@ fn serve_gates_mcp_and_api() {
         b"",
     );
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(get(&s, "/").status, 404);
+    assert_eq!(get(&s, "/nope").status, 404);
 
     // MCP: initialize issues a session; notifications get 202; tools work.
     let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -259,4 +259,91 @@ fn serve_gates_mcp_and_api() {
     assert!(r.json()["error"].is_string());
     let r = get(&s, "/api/sources").json();
     assert!(r.to_string().contains("\"name\":\"app\""), "{r}");
+}
+
+/// Plan 4.2: the UI files load without the token and carry the ADR 0005 headers; approve and
+/// reject over `/api` need it.
+#[test]
+fn serve_ui_and_review() {
+    let home = tempfile::tempdir().unwrap();
+    let s = serve(home.path());
+    for (path, ct, has) in [
+        ("/", "text/html", "/app.js"),
+        ("/app.js", "text/javascript", "textContent"),
+        ("/style.css", "text/css", "prefers-color-scheme"),
+    ] {
+        let r = send(&s, "GET", path, &[], b"");
+        assert_eq!(r.status, 200, "{path}");
+        assert!(r.header("Content-Type").unwrap().starts_with(ct), "{path}");
+        assert!(r.body.contains(has), "{path}");
+        assert_eq!(
+            r.header("Content-Security-Policy"),
+            Some("default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'")
+        );
+        assert_eq!(r.header("X-Content-Type-Options"), Some("nosniff"));
+        assert_eq!(r.header("Referrer-Policy"), Some("no-referrer"));
+    }
+    assert_eq!(send(&s, "POST", "/", &[], b"").status, 405);
+    let r = send(&s, "GET", "/", &[("Host", "evil.example:80")], b"");
+    assert_eq!(r.status, 403);
+    assert_eq!(send(&s, "GET", "/api/proposals", &[], b"").status, 401);
+
+    let propose = |id, path| {
+        let msg = call(
+            id,
+            "propose",
+            json!({ "path": path, "content": "<b>x</b>
+", "reason": "r" }),
+        );
+        let r = rpc(&s, None, msg);
+        assert_eq!(r.json()["result"]["isError"], false, "{}", r.body);
+    };
+    propose(1, "notes/yes.md");
+    propose(2, "notes/no.md");
+    let list = get(&s, "/api/proposals").json();
+    let id = |path: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["path"] == path)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (yes, no) = (id("notes/yes.md"), id("notes/no.md"));
+    let auth = format!("Bearer {}", s.token);
+    let post = |path: &str, auth: &[(&str, &str)]| send(&s, "POST", path, auth, b"");
+
+    let r = post(&format!("/api/proposals/{yes}/approve"), &[]);
+    assert_eq!(r.status, 401);
+    let r = post(
+        &format!("/api/proposals/{yes}/approve"),
+        &[("Authorization", &auth)],
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["status"], "approved");
+    let r = post(
+        &format!("/api/proposals/{yes}/approve"),
+        &[("Authorization", &auth)],
+    );
+    assert_eq!(r.status, 409, "{}", r.body);
+    let r = post(
+        &format!("/api/proposals/{no}/reject"),
+        &[("Authorization", &auth)],
+    );
+    assert_eq!(
+        (r.status, r.json()["status"].clone()),
+        (200, "rejected".into()),
+        "{}",
+        r.body
+    );
+    let r = post(
+        &format!("/api/proposals/{no}/merge"),
+        &[("Authorization", &auth)],
+    );
+    assert_eq!(r.status, 404);
+    assert_eq!(get(&s, "/api/proposals").json(), json!([]));
+    let merged = std::fs::read_to_string(home.path().join("kb/notes/yes.md")).unwrap();
+    assert!(merged.contains("<b>x</b>"), "{merged}");
 }

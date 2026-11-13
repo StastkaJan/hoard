@@ -7,6 +7,7 @@ pub mod git;
 pub mod guard;
 pub mod indexer;
 pub mod ingest;
+pub mod remote;
 pub mod sources;
 pub mod store;
 pub mod surfaces;

@@ -30,7 +30,7 @@ Both are thin adapters over `hoard-core`. Anything a host can or cannot do is re
 |---|---|---|---|---|
 | CF1 | `hoard-core` (whole crate), `check.sh` wasm build of `hoard-core` | Core has no I/O and builds for `wasm32-unknown-unknown` so the Worker can reuse it. | Drop the wasm build step from `check.sh`. Optional: keep the no-I/O rule anyway; it keeps ranking testable. | active |
 | CF2 | `hoard-core::ports` traits; `hoard-local` runtime setup | Async traits carry no `Send` bound (Workers futures are `!Send`); a current-thread `LocalSet` fallback if axum needs it. | Add `+ Send` to the trait futures; use the multi-thread runtime; delete the `LocalSet` fallback. | active |
-| CF5 | `hoard-local::remote` push client (`batch_files` default 50) | Small sync batches because of D1 per-request query limits and Workers Free CPU. | Raise the default or make the batch size a server-announced value. | planned |
+| CF5 | `hoard-local::remote` push client (`batch_files` default 50) | Small sync batches because of D1 per-request query limits and Workers Free CPU. | Raise the default or make the batch size a server-announced value. | active |
 
 Retired ids (never reuse): CF3 (proposals as rows + `hoard pull`) and CF4 (`file.content` on remotes). Both turned out to be needed by any remote holding pushed sources, so they are remote design (ADR 0003, architecture), not Cloudflare adaptations.
 
