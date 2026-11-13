@@ -62,7 +62,7 @@ fn indexed() -> Store {
             hash: "h".into(),
             is_test: false,
         };
-        s.replace_file_with(&file, &chunk_file(&name, &text), &defs, &refs)
+        s.replace_file_with(&file, &chunk_file(&name, &text), &defs, &refs, None)
             .unwrap();
     }
     s
@@ -231,7 +231,7 @@ fn repo_map_divides_by_same_name_defs_and_skips_mod_tests() {
             hash: "h".into(),
             is_test: false,
         };
-        s.replace_file_with(&file, &[], &defs, &refs).unwrap();
+        s.replace_file_with(&file, &[], &defs, &refs, None).unwrap();
     }
     let rows: Vec<String> = s.map_rows("r").unwrap().into_iter().map(|r| r.2).collect();
     // go: 2 refs / 1 def beats new: 2 refs / 2 defs; nothing from `mod tests`.

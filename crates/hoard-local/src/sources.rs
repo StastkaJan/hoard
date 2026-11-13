@@ -2,8 +2,12 @@
 
 use std::path::Path;
 
+use hoard_core::model::SourceKind;
 use hoard_core::secrets::is_secret_path;
 use ignore::WalkBuilder;
+
+use crate::ingest::lang_in;
+use crate::ingest::read::{MAX_DOC_BYTES, is_document};
 
 const DEFAULT_IGNORES: &[&str] = &[
     ".git",
@@ -16,17 +20,26 @@ const DEFAULT_IGNORES: &[&str] = &[
 ];
 pub(crate) const MAX_BYTES: u64 = 1024 * 1024;
 
-/// Indexable files under `root`, as sorted `/`-separated paths relative to it.
-/// Honours `.gitignore`, `.ignore` and git excludes (repo or not), skips default-ignored dirs,
-/// files over 1 MB, binaries (NUL in the first 8 KB) and secret paths. Secret lines are
-/// redacted by the indexer, on the text it indexes.
-pub fn walk(root: &Path) -> Vec<String> {
-    walk_under(root, "")
+/// Size cap for a file of `lang` ([`lang_in`]): 50 MB for documents, 1 MB for the rest.
+pub(crate) fn max_bytes(lang: Option<&str>) -> u64 {
+    if is_document(lang) {
+        MAX_DOC_BYTES
+    } else {
+        MAX_BYTES
+    }
 }
 
-/// [`walk`] restricted to `rel` (a `/`-separated file or dir under `root`; `""` = all).
-/// Only `rel`'s ancestors are descended, so their ignore files still apply.
-pub fn walk_under(root: &Path, rel: &str) -> Vec<String> {
+/// Indexable files under `root`, as sorted `/`-separated paths relative to it.
+/// Honours `.gitignore`, `.ignore` and git excludes (repo or not), skips default-ignored dirs,
+/// files over [`max_bytes`] (logged), binaries (NUL in the first 8 KB; documents exempt) and
+/// secret paths. Secret lines are redacted by the indexer, on the text it indexes.
+pub fn walk(root: &Path) -> Vec<String> {
+    walk_under(root, "", SourceKind::Code)
+}
+
+/// [`walk`] restricted to `rel` (a `/`-separated file or dir under `root`; `""` = all), for a
+/// source of `kind`. Only `rel`'s ancestors are descended, so their ignore files still apply.
+pub fn walk_under(root: &Path, rel: &str, kind: SourceKind) -> Vec<String> {
     let target = root.join(rel);
     let walker = WalkBuilder::new(root)
         .hidden(false)
@@ -58,7 +71,16 @@ pub fn walk_under(root: &Path, rel: &str) -> Vec<String> {
             eprintln!("skip (secret): {rel}");
             continue;
         }
-        if entry.metadata().map_or(true, |m| m.len() > MAX_BYTES) {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let lang = lang_in(&rel, kind);
+        if meta.len() > max_bytes(lang) {
+            eprintln!("skip (too large): {rel}");
+            continue;
+        }
+        if is_document(lang) {
+            files.push(rel);
             continue;
         }
         let Ok(bytes) = std::fs::read(entry.path()) else {

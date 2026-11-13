@@ -2,17 +2,23 @@
 
 use std::path::{Component, Path};
 
+use hoard_core::model::SourceKind;
 use hoard_core::secrets::{is_secret_path, redact};
 
-use crate::sources::MAX_BYTES;
+use crate::ingest::lang_in;
+use crate::ingest::read::{self, is_document};
+use crate::sources::max_bytes;
 
-/// Text of `root/rel`, or its 1-based inclusive `start..=end` lines.
+/// Text of `root/rel` in a source of `kind`, or its 1-based inclusive `start..=end` lines;
+/// for documents (PDF, DOCX, knowledge HTML) the extracted text, never the bytes.
 /// Refuses absolute paths, anything that resolves (via `..` or symlinks) outside the
 /// canonical root, files `indexed` does not know (gitignored, `.git/`, never indexed),
-/// secret paths, binaries and files over 1 MB. Secret-like lines read as `[redacted]`, as indexed. `indexed` gets the canonical
-/// root-relative path in stored form (`/`-separated).
+/// secret paths, binaries and files over the size cap. Secret-like lines read as
+/// `[redacted]`, as indexed. `indexed` gets the canonical root-relative path in stored form
+/// (`/`-separated).
 pub fn read(
     root: &str,
+    kind: SourceKind,
     rel: &str,
     start: Option<u32>,
     end: Option<u32>,
@@ -49,15 +55,17 @@ pub fn read(
     if !meta.is_file() {
         return refuse("not a file");
     }
-    if meta.len() > MAX_BYTES {
-        return refuse("larger than 1 MB");
+    let lang = lang_in(&inside, kind);
+    let max = max_bytes(lang);
+    if meta.len() > max {
+        return refuse(&format!("larger than {} MB", max >> 20));
     }
     let bytes = std::fs::read(&target).map_err(|e| format!("{rel}: {e}"))?;
-    if bytes[..bytes.len().min(8192)].contains(&0) {
+    if !is_document(lang) && bytes[..bytes.len().min(8192)].contains(&0) {
         return refuse("binary file");
     }
-    // Same normalisation and redaction as the indexer, so line numbers match search hits.
-    let (text, _) = redact(&String::from_utf8_lossy(&bytes).replace("\r\n", "\n"));
+    // Same extraction and redaction as the indexer, so line numbers match search hits.
+    let (text, _) = redact(&read::text(lang, &bytes).or_else(refuse)?);
     if start.is_none() && end.is_none() {
         return Ok(text);
     }
@@ -76,6 +84,7 @@ pub fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::MAX_BYTES;
 
     struct Fx {
         _dir: tempfile::TempDir,
@@ -103,22 +112,29 @@ mod tests {
 
     /// Every file counts as indexed, so these tests exercise the disk checks alone.
     fn rd(root: &str, rel: &str, s: Option<u32>, e: Option<u32>) -> Result<String, String> {
-        read(root, rel, s, e, |_| Ok(true))
+        read(root, SourceKind::Code, rel, s, e, |_| Ok(true))
     }
 
     #[test]
     fn only_indexed_files_are_served() {
         let f = fixture();
         let only_a = |p: &str| Ok(p == "a.txt");
-        assert!(read(&f.root, "./a.txt", None, None, only_a).is_ok());
-        let e = read(&f.root, "sub/b.txt", None, None, only_a).unwrap_err();
+        assert!(read(&f.root, SourceKind::Code, "./a.txt", None, None, only_a).is_ok());
+        let e = read(&f.root, SourceKind::Code, "sub/b.txt", None, None, only_a).unwrap_err();
         assert!(e.contains("no such file inside the source root"), "{e}");
         // The lookup gets the stored form, whatever spelling was asked for.
         let seen = std::cell::RefCell::new(String::new());
-        let _ = read(&f.root, "sub/./../sub//b.txt", None, None, |p| {
-            *seen.borrow_mut() = p.into();
-            Ok(true)
-        });
+        let _ = read(
+            &f.root,
+            SourceKind::Code,
+            "sub/./../sub//b.txt",
+            None,
+            None,
+            |p| {
+                *seen.borrow_mut() = p.into();
+                Ok(true)
+            },
+        );
         assert_eq!(*seen.borrow(), "sub/b.txt");
     }
 

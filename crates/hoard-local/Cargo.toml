@@ -28,6 +28,8 @@ fastembed = { version = "7.7.0", default-features = false, features = ["onnx", "
 ureq = { version = "3.5.1", features = ["json"] }
 sqlite-vec = "0.1"
 notify = "8"
+lopdf = { version = "0.47.0", default-features = false }
+zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,10 +1,12 @@
-//! File -> chunks. Tree-sitter for code, headings for markdown, line windows otherwise.
+//! File -> chunks. Tree-sitter for code, headings for markdown and extracted documents,
+//! line windows otherwise.
 //!
 //! Size limit: a chunk holds at most [`MAX_LINES`] source lines (lines, not chars, so
 //! ranges stay easy to reason about). Longer spans are split into consecutive parts with
 //! no overlap; continuation parts of a definition or section get its signature/heading
 //! line prepended to `content`, while `start_line` stays the part's real first line.
 
+mod document;
 mod lines;
 mod markdown;
 mod treesitter;
@@ -28,8 +30,14 @@ struct Span {
 
 /// Chunks of one file; `ord` from 0, lines 1-based inclusive.
 pub fn chunk_file(path: &str, text: &str) -> Vec<Chunk> {
+    chunk_text(super::lang_of(path), text)
+}
+
+/// [`chunk_file`] for an explicit lang (as from [`super::lang_in`]).
+pub fn chunk_text(lang: Option<&str>, text: &str) -> Vec<Chunk> {
     let lines: Vec<&str> = text.lines().collect();
-    let spans = match super::lang_of(path) {
+    let spans = match lang {
+        Some(lang @ ("pdf" | "docx" | "html")) => return document::chunks(&lines, lang == "pdf"),
         Some("markdown") => markdown::spans(&lines),
         Some(lang) => {
             treesitter::spans(lang, text, lines.len()).unwrap_or_else(|| lines::spans(&lines))

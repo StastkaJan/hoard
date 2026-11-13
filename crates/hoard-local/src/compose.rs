@@ -9,7 +9,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hoard_core::model::{File, Source, SourceKind, Symbol};
-use hoard_core::ports::{Backend, Caps, RefHit, SearchParams, SourceInfo, SymbolHit};
+use hoard_core::notes;
+use hoard_core::ports::{Backend, Caps, NoteHit, RefHit, SearchParams, SourceInfo, SymbolHit};
 use hoard_core::query;
 use hoard_core::rank::{self, Candidate, DEFAULT_TOKEN_BUDGET, FileHits, List};
 use hoard_core::secrets::redact;
@@ -236,15 +237,37 @@ impl Services {
                             .is_some_and(|r| r.starts_with('/'))
                 })
                 .collect();
-            let paths = sources::walk_under(root, rel);
+            let paths = sources::walk_under(root, rel, src.kind);
             for path in &paths {
                 let Ok(bytes) = std::fs::read(root.join(path)) else {
                     skipped += 1;
                     continue;
                 };
-                // Redacted before hashing, so what is checked is exactly what is stored.
-                let (text, redacted) = redact(&normalize(&bytes));
-                let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+                // Documents hash their bytes, so an unchanged file is not re-extracted.
+                let lang = ingest::lang_in(path, src.kind);
+                let doc_hash = ingest::read::is_document(lang)
+                    .then(|| blake3::hash(&bytes).to_hex().to_string());
+                if doc_hash.is_some() && known.get(path) == doc_hash.as_ref() {
+                    known.remove(path);
+                    continue;
+                }
+                let text = match ingest::read::text(lang, &bytes) {
+                    Ok(t) => t,
+                    Err(why) => {
+                        eprintln!("skip ({why}): {path}");
+                        skipped += 1;
+                        // Not a passing read error: drop the old version from the index.
+                        if known.remove(path).is_some() {
+                            db(self.store.delete_file(&src.name, path))?;
+                            deleted += 1;
+                        }
+                        continue;
+                    }
+                };
+                // Other files are redacted before hashing, so what is checked is what is stored.
+                let (text, redacted) = redact(&text);
+                let hash =
+                    doc_hash.unwrap_or_else(|| blake3::hash(text.as_bytes()).to_hex().to_string());
                 if known.remove(path).as_ref() == Some(&hash) {
                     continue;
                 }
@@ -254,17 +277,25 @@ impl Services {
                 let file = File {
                     source: src.name.clone(),
                     path: path.clone(),
-                    lang: ingest::lang_of(path).unwrap_or("text").to_string(),
+                    lang: lang.unwrap_or("text").to_string(),
                     hash,
                     is_test: ingest::is_test_path(path),
                 };
                 // shortcut: chunker and tag queries each parse the file; share the tree if indexing gets slow.
                 let (defs, refs) = ingest::symbols::extract(path, &text);
+                let note = (file.lang == "markdown").then(|| {
+                    let (n, warning) = notes::parse(path, &text);
+                    if let Some(w) = warning {
+                        eprintln!("note: {path}: {w}");
+                    }
+                    n
+                });
                 db(self.store.replace_file_with(
                     &file,
-                    &ingest::chunk_file(path, &text),
+                    &ingest::chunk_text(lang, &text),
                     &defs,
                     &refs,
+                    note.as_ref(),
                 ))?;
                 changed += 1;
             }
@@ -275,6 +306,9 @@ impl Services {
             }
             scanned += paths.len();
             deleted += gone.len();
+        }
+        if changed + deleted > 0 {
+            self.warn_default_tones(&src.name)?;
         }
         let embedded = self.embed_pending(&src.name)?;
         Ok(IndexReport {
@@ -352,6 +386,24 @@ impl Services {
             .find(|s| s.name == source)
             .ok_or_else(|| format!("no source named {source}"))
     }
+
+    /// `notes::prompts` honours only the first `default: true` tone of a source.
+    fn warn_default_tones(&self, source: &str) -> Result<(), String> {
+        let defaults: Vec<String> = db(self.store.prompt_notes())?
+            .into_iter()
+            .filter(|h| h.source == source && h.note.kind == "tone")
+            .filter(|h| h.note.meta.get("default") == Some(&true.into()))
+            .map(|h| h.path)
+            .collect();
+        if defaults.len() > 1 {
+            eprintln!(
+                "warn: {source}: several default tones ({}); using {}",
+                defaults.join(", "),
+                defaults[0]
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Backend for Services {
@@ -378,7 +430,7 @@ impl Backend for Services {
             .iter()
             .find(|s| s.name == source)
             .ok_or_else(|| format!("no source named {source}"))?;
-        guard::read(&src.root, path, start, end, |p| {
+        guard::read(&src.root, src.kind, path, start, end, |p| {
             db(self.store.has_file(source, p))
         })
     }
@@ -432,6 +484,26 @@ impl Backend for Services {
         self.known(source)?;
         let rows = db(self.store.map_rows(source))?;
         Ok(ingest::symbols::repo_map(rows, budget_tokens))
+    }
+
+    async fn notes(
+        &self,
+        source: Option<&str>,
+        path: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<Vec<NoteHit>, String> {
+        if let Some(s) = source {
+            self.known(s)?;
+        }
+        db(self.store.notes(source, path, title))
+    }
+
+    async fn backlinks(&self, source: &str, path: &str) -> Result<Vec<String>, String> {
+        db(self.store.backlinks(source, path))
+    }
+
+    async fn prompt_notes(&self) -> Result<Vec<NoteHit>, String> {
+        db(self.store.prompt_notes())
     }
 
     fn caps(&self) -> Caps {
@@ -553,9 +625,4 @@ fn candidate(h: &KeywordHit) -> Candidate {
         content: h.content.clone(),
         ranks: Vec::new(),
     }
-}
-
-/// Lossy UTF-8 with `\r\n` → `\n`, so a CRLF checkout hashes and chunks like an LF one.
-fn normalize(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).replace("\r\n", "\n")
 }

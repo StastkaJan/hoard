@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::model::{SourceKind, Symbol};
+use crate::notes::{self, Prompt};
 use crate::ports::{Backend, Caps, SearchParams};
 use crate::rank::FileHits;
 
@@ -17,6 +18,7 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
 
 const DEFAULT_LIMIT: u64 = 10;
 const MAX_LIMIT: u64 = 20;
@@ -30,6 +32,8 @@ const MAX_REFS: u64 = 200;
 const MAP_TOKENS: usize = 1500;
 /// Most a file outline returns (~16 KB of text), besides [`READ_LINES`].
 const OUTLINE_TOKENS: usize = 4000;
+/// Most of a note body `prompts/get` returns (~8k tokens).
+const PROMPT_CHARS: usize = 32_000;
 
 type RpcResult = Result<Value, (i64, String)>;
 
@@ -63,6 +67,8 @@ pub async fn handle(b: &impl Backend, msg: &str) -> Option<String> {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools(b.caps()) })),
         "tools/call" => call(b, params).await,
+        "prompts/list" => prompt_list(b).await,
+        "prompts/get" => prompt_get(b, &params).await,
         _ => Err((METHOD_NOT_FOUND, format!("method not found: {method}"))),
     };
     Some(match out {
@@ -86,7 +92,7 @@ fn initialize(params: &Value) -> RpcResult {
         .unwrap_or(&PROTOCOL_VERSIONS[0]);
     Ok(json!({
         "protocolVersion": version,
-        "capabilities": { "tools": {} },
+        "capabilities": { "tools": {}, "prompts": {} },
         "serverInfo": { "name": "hoard", "version": env!("CARGO_PKG_VERSION") },
     }))
 }
@@ -167,8 +173,21 @@ fn tools(_caps: Caps) -> Value {
             }
         },
         {
+            "name": "note",
+            "description": "Read a knowledge note (any indexed markdown file) by path or title: its frontmatter (title, type, tags, ...), links, backlinks (files linking to it) and body. Use it after `search` finds a note, or to follow links between notes. Example: {\"title\": \"Deploy steps\"}",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Source name; default all" },
+                    "path": { "type": "string", "description": "Relative to the source root, e.g. docs/deploy.md" },
+                    "title": { "type": "string", "description": "Note title (case-insensitive); used when no path is given" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "sources",
-            "description": "List registered sources with kind, root and index counts. Use it to learn source names for `search` and `read`, or to check whether anything is indexed. Example: {}",
+            "description": "List registered sources with kind, root and index counts, and the tone guides (MCP prompts `tone/<name>`) for writing texts. Use it to learn source names for `search` and `read`, to check whether anything is indexed, or to pick a tone. Example: {}",
             "inputSchema": { "type": "object", "additionalProperties": false }
         }
     ])
@@ -192,6 +211,7 @@ async fn call(b: &impl Backend, params: Value) -> RpcResult {
         "symbol" => symbol(b, args).await,
         "references" => references(b, args).await,
         "outline" => outline(b, args).await,
+        "note" => note(b, args).await,
         other => return Err((INVALID_PARAMS, format!("unknown tool: {other}"))),
     };
     // Tool failures go to the model as results so it can correct itself.
@@ -320,13 +340,18 @@ async fn read(b: &impl Backend, args: Value) -> Result<String, String> {
     if a.start.is_some() || a.end.is_some() {
         return Ok(text);
     }
+    Ok(cap_lines(text))
+}
+
+/// At most [`READ_LINES`] lines, then a note pointing at `start`/`end`.
+fn cap_lines(text: String) -> String {
     match text.match_indices('\n').nth(READ_LINES - 1) {
-        Some((cut, _)) if cut + 1 < text.len() => Ok(format!(
+        Some((cut, _)) if cut + 1 < text.len() => format!(
             "{}\n[truncated at line {READ_LINES} of {}; pass start/end for more]",
             &text[..cut],
             text.lines().count()
-        )),
-        _ => Ok(text),
+        ),
+        _ => text,
     }
 }
 
@@ -335,7 +360,7 @@ async fn sources(b: &impl Backend) -> Result<String, String> {
     if srcs.is_empty() {
         return Ok("No sources registered. Run `hoard add <path>` in a terminal.".into());
     }
-    Ok(srcs
+    let mut out = srcs
         .iter()
         .map(|s| {
             let counts = match s.indexed {
@@ -345,7 +370,132 @@ async fn sources(b: &impl Backend) -> Result<String, String> {
             format!("{} ({}) {}: {counts}", s.name, s.kind.as_str(), s.root)
         })
         .collect::<Vec<_>>()
-        .join("\n"))
+        .join("\n");
+    let tones: Vec<Prompt> = notes::prompts(&b.prompt_notes().await?)
+        .into_iter()
+        .filter(|p| p.kind == "tone")
+        .collect();
+    if !tones.is_empty() {
+        out += "\n\nTone guides (MCP prompts; fetch one before writing a text):";
+        for t in tones {
+            out += &format!(
+                "\n{} [{}] applies to: {}",
+                t.name,
+                t.source,
+                t.applies_to.join(", ")
+            );
+            if t.default {
+                out += " (default)";
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoteArgs {
+    source: Option<String>,
+    path: Option<String>,
+    title: Option<String>,
+}
+
+async fn note(b: &impl Backend, args: Value) -> Result<String, String> {
+    let a: NoteArgs = parse("note", args)?;
+    // Stored paths use `/`; accept `\` as `read` does.
+    let path = a.path.map(|p| p.replace('\\', "/"));
+    let title = a.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let what = match (&path, title) {
+        (Some(p), _) => format!("at {p}"),
+        (None, Some(t)) => format!("titled {t:?}"),
+        (None, None) => return Err("note: pass a path or a title".into()),
+    };
+    let title = if path.is_some() { None } else { title };
+    let mut hits = b.notes(a.source.as_deref(), path.as_deref(), title).await?;
+    let h = match hits.len() {
+        0 => return Err(format!("note: no indexed note {what}")),
+        1 => hits.remove(0),
+        _ => {
+            let list: Vec<String> = hits
+                .iter()
+                .map(|h| format!("[{}] {}", h.source, h.path))
+                .collect();
+            return Err(format!(
+                "note: several notes {what}; pass source and path:\n{}",
+                list.join("\n")
+            ));
+        }
+    };
+    let n = &h.note;
+    let mut out = format!(
+        "[{}] {}\ntitle: {}\ntype: {}",
+        h.source, h.path, n.title, n.kind
+    );
+    if !n.tags.is_empty() {
+        out += &format!("\ntags: {}", n.tags.join(", "));
+    }
+    for (k, v) in n
+        .meta
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "title" | "type" | "tags"))
+    {
+        out += &format!(
+            "\n{k}: {}",
+            v.as_str().map_or_else(|| v.to_string(), str::to_string)
+        );
+    }
+    if !n.links.is_empty() {
+        out += &format!("\nlinks: {}", n.links.join(", "));
+    }
+    let back = b.backlinks(&h.source, &h.path).await?;
+    out += &format!(
+        "\nbacklinks: {}",
+        if back.is_empty() {
+            "none".into()
+        } else {
+            back.join(", ")
+        }
+    );
+    let text = b.read(&h.source, &h.path, None, None).await?;
+    out += &format!("\n\n{}", cap_lines(notes::split(&text).1.to_string()));
+    Ok(out)
+}
+
+async fn prompt_list(b: &impl Backend) -> RpcResult {
+    let notes = b.prompt_notes().await.map_err(|e| (INTERNAL_ERROR, e))?;
+    let list: Vec<Value> = notes::prompts(&notes)
+        .into_iter()
+        .map(|p| json!({ "name": p.name, "description": p.description, "arguments": [] }))
+        .collect();
+    Ok(json!({ "prompts": list }))
+}
+
+async fn prompt_get(b: &impl Backend, params: &Value) -> RpcResult {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or((INVALID_PARAMS, "prompts/get: missing name".into()))?;
+    let notes = b.prompt_notes().await.map_err(|e| (INTERNAL_ERROR, e))?;
+    let p = notes::prompts(&notes)
+        .into_iter()
+        .find(|p| p.name == name)
+        .ok_or((INVALID_PARAMS, format!("unknown prompt: {name}")))?;
+    let text = b
+        .read(&p.source, &p.path, None, None)
+        .await
+        .map_err(|e| (INTERNAL_ERROR, e))?;
+    let mut body = notes::split(&text).1.trim().to_string();
+    if body.len() > PROMPT_CHARS {
+        body.truncate(body.floor_char_boundary(PROMPT_CHARS));
+        body += &format!(
+            "\n[truncated; the rest via `read` {{\"source\": \"{}\", \"path\": \"{}\"}}]",
+            p.source, p.path
+        );
+    }
+    Ok(json!({
+        "description": p.description,
+        "messages": [{ "role": "user", "content": { "type": "text", "text": body } }],
+    }))
 }
 
 #[derive(Deserialize)]
@@ -518,7 +668,7 @@ fn format_outline(syms: &[Symbol]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::{RefHit, SourceInfo, SymbolHit};
+    use crate::ports::{NoteHit, RefHit, SourceInfo, SymbolHit};
     use crate::rank::Hit;
 
     fn sym(name: &str, parent: Option<&str>, start: u32, end: u32) -> Symbol {
@@ -573,6 +723,9 @@ mod tests {
                 "app" if path.starts_with("lines") => {
                     let n: usize = path[5..].parse().unwrap();
                     Ok((1..=n).map(|i| format!("l{i}\n")).collect())
+                }
+                "app" if path.ends_with(".md") => {
+                    Ok(format!("---\ntitle: x\n---\nbody of {path}\n"))
                 }
                 "app" => Ok(format!("{path} from {}", start.unwrap_or(1))),
                 _ => Err(format!("no source named {source}")),
@@ -643,6 +796,50 @@ mod tests {
         }
         async fn repo_map(&self, _source: &str, budget: usize) -> Result<String, String> {
             Ok(format!("src/a.rs\n  fn main() {budget}\n"))
+        }
+        async fn notes(
+            &self,
+            _source: Option<&str>,
+            path: Option<&str>,
+            title: Option<&str>,
+        ) -> Result<Vec<NoteHit>, String> {
+            let hit = |p: &str| NoteHit {
+                source: "app".into(),
+                path: p.into(),
+                note: notes::parse(
+                    p,
+                    "---\ntitle: Deploy\ntags: [ops]\nsources: [app]\n---\nSee [[Other]].\n",
+                )
+                .0,
+            };
+            Ok(match (path, title) {
+                (Some("docs/deploy.md"), _) | (None, Some("deploy")) => vec![hit("docs/deploy.md")],
+                (None, Some("dup")) => vec![hit("a.md"), hit("b.md")],
+                _ => vec![],
+            })
+        }
+        async fn backlinks(&self, _source: &str, path: &str) -> Result<Vec<String>, String> {
+            Ok(vec![format!("links-to-{path}")])
+        }
+        async fn prompt_notes(&self) -> Result<Vec<NoteHit>, String> {
+            if !self.indexed {
+                return Ok(vec![]);
+            }
+            let hit = |p: &str, text: &str| NoteHit {
+                source: "app".into(),
+                path: p.into(),
+                note: notes::parse(p, text).0,
+            };
+            Ok(vec![
+                hit(
+                    "skills/review/SKILL.md",
+                    "---\ndescription: Reviews code\n---\n",
+                ),
+                hit(
+                    "tones/press.md",
+                    "---\ntype: tone\napplies_to: [press-release]\ndefault: true\n---\n",
+                ),
+            ])
         }
         fn caps(&self) -> Caps {
             Caps {
@@ -736,6 +933,7 @@ mod tests {
                 "symbol",
                 "references",
                 "outline",
+                "note",
                 "sources"
             ]
         );
@@ -932,6 +1130,69 @@ mod tests {
         assert_eq!(
             t,
             "[app] repo map (most-referenced definitions)\nsrc/a.rs\n  fn main() 1500"
+        );
+    }
+
+    #[test]
+    fn note_tool_shows_frontmatter_backlinks_and_body() {
+        let b = Fake {
+            indexed: true,
+            ..Fake::default()
+        };
+        let (t, err) = call_tool(&b, "note", json!({ "title": " deploy " }));
+        assert!(!err, "{t}");
+        assert_eq!(
+            t,
+            "[app] docs/deploy.md\ntitle: Deploy\ntype: note\ntags: ops\nsources: [\"app\"]\nlinks: [[other]]\nbacklinks: links-to-docs/deploy.md\n\nbody of docs/deploy.md\n"
+        );
+        let (t, err) = call_tool(
+            &b,
+            "note",
+            json!({ "source": "app", "path": "docs\\deploy.md" }),
+        );
+        assert!(!err && t.starts_with("[app] docs/deploy.md\n"), "{t}");
+        let (t, err) = call_tool(&b, "note", json!({ "path": "nope.md" }));
+        assert!(err && t == "note: no indexed note at nope.md", "{t}");
+        let (t, err) = call_tool(&b, "note", json!({ "title": "dup" }));
+        assert!(
+            err && t.contains("several notes") && t.ends_with("[app] a.md\n[app] b.md"),
+            "{t}"
+        );
+        let (t, err) = call_tool(&b, "note", json!({}));
+        assert!(err && t.contains("path or a title"), "{t}");
+    }
+
+    #[test]
+    fn prompts_list_get_and_tones_in_sources() {
+        let r = rpc(req(
+            "initialize",
+            json!({ "protocolVersion": "2025-11-25" }),
+        ));
+        assert!(r["result"]["capabilities"]["prompts"].is_object());
+        let r = rpc(req("prompts/list", json!({})));
+        assert_eq!(
+            r["result"]["prompts"],
+            json!([
+                { "name": "review", "description": "Reviews code", "arguments": [] },
+                { "name": "tone/press", "description": "Tone guide: press", "arguments": [] }
+            ])
+        );
+        let r = rpc(req("prompts/get", json!({ "name": "tone/press" })));
+        assert_eq!(r["result"]["messages"][0]["role"], "user");
+        assert_eq!(
+            r["result"]["messages"][0]["content"]["text"],
+            "body of tones/press.md"
+        );
+        let r = rpc(req("prompts/get", json!({ "name": "nope" })));
+        assert_eq!(r["error"]["code"], INVALID_PARAMS);
+        let b = Fake {
+            indexed: true,
+            ..Fake::default()
+        };
+        let (t, _) = call_tool(&b, "sources", json!({}));
+        assert!(
+            t.ends_with("\ntone/press [app] applies to: press-release (default)"),
+            "{t}"
         );
     }
 }

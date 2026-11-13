@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hoard_core::model::{Chunk, File, Ref, Source, SourceKind, Symbol};
+use hoard_core::model::{Chunk, File, Note, Ref, Source, SourceKind, Symbol};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Result, TransactionBehavior, params};
 
@@ -13,8 +13,10 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0001_init.sql"),
     include_str!("0002_porter.sql"),
     include_str!("0003_symbols.sql"),
+    include_str!("0004_notes.sql"),
 ];
 
+mod notes;
 mod symbols;
 mod vector;
 
@@ -70,8 +72,22 @@ impl Store {
 
     fn init(mut db: Connection) -> Result<Self> {
         db.busy_timeout(Duration::from_secs(5))?;
-        // In-memory databases answer "memory"; that is fine.
-        db.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+        // The WAL switch upgrades a read lock to a write lock, which SQLite never retries via
+        // busy_timeout: another process converting the same fresh DB fails it at once.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            // In-memory databases answer "memory"; that is fine.
+            match db.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))
+            {
+                Err(e)
+                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                r => break r.map(drop)?,
+            }
+        }
         db.pragma_update(None, "foreign_keys", true)?;
         // IMMEDIATE + re-read inside: two processes opening a fresh DB migrate once.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -139,16 +155,18 @@ impl Store {
 
     /// Replaces `file` and all its chunks in one transaction. `file.source` must exist.
     pub fn replace_file(&mut self, file: &File, chunks: &[Chunk]) -> Result<()> {
-        self.replace_file_with(file, chunks, &[], &[])
+        self.replace_file_with(file, chunks, &[], &[], None)
     }
 
-    /// [`Self::replace_file`] plus the file's symbols and references, same transaction.
+    /// [`Self::replace_file`] plus the file's symbols, references and note (markdown), same
+    /// transaction.
     pub fn replace_file_with(
         &mut self,
         file: &File,
         chunks: &[Chunk],
         defs: &[Symbol],
         refs: &[Ref],
+        note: Option<&Note>,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
         let source_id: i64 = tx.query_row(
@@ -184,6 +202,9 @@ impl Store {
             }
         }
         symbols::insert(&tx, file_id, defs, refs)?;
+        if let Some(n) = note {
+            notes::insert(&tx, file_id, n)?;
+        }
         tx.commit()
     }
 

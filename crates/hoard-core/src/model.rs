@@ -94,3 +94,17 @@ pub struct Ref {
     /// The referencing line, trimmed.
     pub ctx: String,
 }
+
+/// A markdown file's frontmatter, title and links (`notes::parse`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    /// Frontmatter `title`, else the first `# ` heading, else the file stem.
+    pub title: String,
+    /// `type`: one of `notes::TYPES`.
+    pub kind: String,
+    pub tags: Vec<String>,
+    /// The whole frontmatter mapping (empty if none or unusable).
+    pub meta: serde_json::Map<String, serde_json::Value>,
+    /// Source-relative paths, or `[[key]]` (lowercased title or stem) for wiki links.
+    pub links: Vec<String>,
+}

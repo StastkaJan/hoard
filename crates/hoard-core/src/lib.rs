@@ -7,6 +7,7 @@
 pub mod eval;
 pub mod mcp;
 pub mod model;
+pub mod notes;
 pub mod ports;
 pub mod query;
 pub mod rank;

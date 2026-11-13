@@ -1,9 +1,12 @@
-//! Ingest pipeline pieces: language detection, test-path detection and chunking.
+//! Ingest pipeline pieces: reading, language detection, test-path detection and chunking.
 
 pub mod chunk;
+pub mod read;
 pub mod symbols;
 
-pub use chunk::chunk_file;
+use hoard_core::model::SourceKind;
+
+pub use chunk::{chunk_file, chunk_text};
 
 /// Language id by file extension; `None` means unknown (line-window chunking).
 pub fn lang_of(path: &str) -> Option<&'static str> {
@@ -15,8 +18,17 @@ pub fn lang_of(path: &str) -> Option<&'static str> {
         "js" | "mjs" | "cjs" | "jsx" => "javascript",
         "py" => "python",
         "md" | "markdown" => "markdown",
+        "pdf" => "pdf",
+        "docx" => "docx",
+        "html" | "htm" => "html",
         _ => return None,
     })
+}
+
+/// [`lang_of`] as indexed in a source of `kind`: HTML is a document in knowledge sources
+/// and plain text in code sources, where its markup and inline scripts are the code.
+pub fn lang_in(path: &str, kind: SourceKind) -> Option<&'static str> {
+    lang_of(path).filter(|l| *l != "html" || kind == SourceKind::Knowledge)
 }
 
 /// True for paths that look like tests (`tests/`, `test/`, `__tests__/`, `*_test.*`,

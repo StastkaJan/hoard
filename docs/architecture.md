@@ -75,7 +75,8 @@ chunk_fts                                -- FTS5 contentless-delete (content='',
 chunk_vec                                -- SQLite hosts only, sqlite-vec(chunk_id, embedding float[N]); AFTER DELETE trigger on chunk removes the row
 symbol(id PK, file_id → file ON DELETE CASCADE, name, kind, parent, signature, start_line, end_line, doc)
 ref(id PK, file_id → file ON DELETE CASCADE, name, line, ctx)          -- name-match references
-note(file_id PK → file ON DELETE CASCADE, title, type, tags_json, links_json)
+note(file_id PK → file ON DELETE CASCADE, title, type, tags_json, meta_json)   -- meta_json = whole frontmatter
+link(from_file → file ON DELETE CASCADE, target_path)  -- PK(from_file, target_path), index on target_path; a path in the same source, or [[key]] (lowercased title/stem) for wiki links, matched when backlinks are read
 proposal(id TEXT PK /* ulid */, source_id → source ON DELETE CASCADE, path, base_hash, content, reason, author,
          status CHECK (status IN ('open','approved','rejected','applied','conflict')), created_at, decided_at)
                                          -- owner host: content lives on the git branch; remote: content + base_hash in the row
@@ -103,7 +104,7 @@ Vectorize ids: first 32 hex chars of `blake3(source/path#ord)` (ids are length-l
 - **Pull** — `GET /sync/proposals?status=approved` → for each: if main already has a commit with trailer `Hoard-Proposal: <id>`, skip to the ack; else local proposal branch + commit + merge carrying that trailer (same code as local approve; if `base_hash` ≠ current file hash, keep the branch and mark `conflict`) → `POST /sync/proposals/<id>/applied` (idempotent) → reindex → push. A crash between merge and ack cannot replay the merge.
 
 ## Document sources — classic RAG over company documents (issue #1)
-Company documents (PDF, Word, HTML, plain text) become a third source kind, `documents`, indexed and searched like everything else. Hoard still does **retrieval only**: it returns cited chunks; the agent's own model writes the answer (spec: no answer generation).
+Company documents (PDF, Word, HTML, plain text) need no source kind of their own: they are recognised by extension (`.pdf`, `.docx` in any source; `.html`/`.htm` in knowledge sources, since in code sources HTML is code) and indexed and searched like everything else. Hoard still does **retrieval only**: it returns cited chunks; the agent's own model writes the answer (spec: no answer generation).
 - **Readers** (`hoard-local/src/ingest/read/`, native only): one function per format → plain text with structure markers. PDF: text layer per page (form feed between pages); DOCX: paragraphs + headings from `word/document.xml`; HTML: visible text, headings kept; `.txt`/`.md` as today. Scanned PDFs with no text layer are skipped and logged (OCR out of scope).
 - **Chunking**: by heading, else by paragraph, ~300–500 tokens, no overlap; each chunk keeps its page (PDF) or heading path as `symbol`, so hits cite `report.pdf p. 12` or `handbook.docx › Leave › Sick days`.
 - **Same pipeline after extraction**: secret redaction on the extracted text, content hash on the file bytes (re-extract only on change), FTS + vectors, RRF. `read` returns the extracted text, never the binary.

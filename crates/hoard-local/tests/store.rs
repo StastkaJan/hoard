@@ -272,7 +272,7 @@ fn on_disk_open_twice_and_migrations_idempotent() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 }
 
 #[test]
@@ -301,4 +301,27 @@ fn migration_2_reindexes_existing_rows_with_stemming() {
         .unwrap();
     assert!(paths(&s, &["parse"], &Filter::default()).is_empty());
     assert_eq!(paths(&s, &["other"], &Filter::default()), ["a:p.rs"]);
+}
+
+#[test]
+fn many_connections_opening_a_fresh_db_at_once_all_succeed() {
+    // Two `hoard mcp` on a fresh HOARD_HOME: the WAL switch upgrades a read lock to a write
+    // lock, which SQLite does not retry through busy_timeout.
+    for _ in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hoard.db");
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let opens: Vec<_> = (0..8)
+            .map(|_| {
+                let (path, gate) = (path.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    gate.wait();
+                    Store::open(&path).map(drop)
+                })
+            })
+            .collect();
+        for t in opens {
+            t.join().unwrap().unwrap();
+        }
+    }
 }

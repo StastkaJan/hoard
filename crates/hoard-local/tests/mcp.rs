@@ -142,6 +142,7 @@ fn initialize_list_search_read() {
             "symbol",
             "references",
             "outline",
+            "note",
             "sources"
         ]
     );

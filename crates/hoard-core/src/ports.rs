@@ -1,6 +1,6 @@
 //! What a host must provide to the shared surfaces (MCP now; web API later).
 
-use crate::model::{SourceKind, Symbol};
+use crate::model::{Note, SourceKind, Symbol};
 use crate::rank::FileHits;
 
 /// What the host can do; tools are listed from this, never from "which host is this".
@@ -53,6 +53,13 @@ pub struct RefHit {
     pub ctx: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteHit {
+    pub source: String,
+    pub path: String,
+    pub note: Note,
+}
+
 // cf-adapt(CF2): no Send bound because Workers futures are !Send. Remove: add `+ Send` to the futures (`-> impl Future<Output = ..> + Send`) and use the multi-thread runtime.
 #[allow(async_fn_in_trait)]
 pub trait Backend {
@@ -84,6 +91,17 @@ pub trait Backend {
     async fn outline(&self, source: &str, path: &str) -> Result<Vec<Symbol>, String>;
     /// Most-referenced definitions of a source, grouped by file, within `budget_tokens`.
     async fn repo_map(&self, source: &str, budget_tokens: usize) -> Result<String, String>;
+    /// Indexed notes by exact path or case-insensitive title, optionally in one source.
+    async fn notes(
+        &self,
+        source: Option<&str>,
+        path: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<Vec<NoteHit>, String>;
+    /// Paths of files in `source` linking to the note at `path`.
+    async fn backlinks(&self, source: &str, path: &str) -> Result<Vec<String>, String>;
+    /// Every `type: skill` and `type: tone` note, ordered by source and path.
+    async fn prompt_notes(&self) -> Result<Vec<NoteHit>, String>;
     fn caps(&self) -> Caps;
 }
 
