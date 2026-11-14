@@ -147,7 +147,9 @@ fn serve_gates_mcp_and_api() {
         b"",
     );
     assert_eq!(r.status, 401);
-    let wrong = format!("Bearer {}0", &s.token[..63]);
+    // flip the last hex digit so the wrong token never equals the real one
+    let last = if s.token.ends_with('0') { '1' } else { '0' };
+    let wrong = format!("Bearer {}{last}", &s.token[..63]);
     let r = send(&s, "GET", "/api/sources", &[("Authorization", &wrong)], b"");
     assert_eq!(r.status, 401);
     let auth = format!("Bearer {}", s.token);
