@@ -83,9 +83,9 @@ hoard eval [--file eval/queries.yaml] [--mode bm25|vector|hybrid]
 
 ## Config (`~/.hoard/config.toml`)
 ```toml
-[embed]
-provider = "local"            # local | ollama | openai | none
-model = "..."                 # chosen by eval (open question 3)
+[embed]                       # optional: missing = provider "local" with the default model
+provider = "local"            # local | ollama | openai | none (keyword only; env HOARD_EMBED=none forces it)
+model = "jinaai/jina-embeddings-v2-base-code"   # local default, chosen by eval
 
 [remote]                      # optional: a `hoard serve --public` host or the Worker
 url = "https://hoard.example.com"
@@ -110,6 +110,7 @@ push = false
 - When an agent calls `search` before a source is indexed, then Hoard indexes in the background and answers from keyword search now, with a `partial: <source> (0 files yet)` line naming each searched source still empty and being indexed.
 - When a file changes on disk, then its chunks and symbols are replaced within 5 s and nothing else is re-embedded.
 - When the embedding model changes, then vectors are rebuilt; FTS rows and symbols are kept.
+- When config.toml has no `[embed]`, then the first index downloads the local default model (~640 MB, once, to `~/.hoard/models`) after one stderr line saying so and how to opt out (`[embed] provider = "none"`); if the download fails, it warns and indexes keyword only.
 - When the query contains identifiers (`getUserById`, `parse_args`), then exact-match chunks and definitions rank first.
 - When `read` gets a path outside registered sources (`..`, absolute, symlink escape), then it refuses.
 - When an agent calls `propose`, then nothing on the KB main branch changes and review shows the diff.

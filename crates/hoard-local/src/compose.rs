@@ -99,7 +99,9 @@ impl Services {
     pub fn local() -> Result<Self, String> {
         let path = config::hoard_home().join("config.toml");
         let cfg = config::Config::load(&path)?;
-        let mut svc = Self::open(cfg.sources, &Store::default_path())?.with_embed_config(cfg.embed);
+        let embed = cfg.embed_in_effect();
+        let mut svc =
+            Self::open(cfg.sources, &Store::default_path())?.with_embed_config(Some(embed));
         svc.prune = path.exists();
         Ok(svc)
     }
@@ -140,9 +142,9 @@ impl Services {
         &self.sources
     }
 
-    /// Whether `cfg` has other sources or `[embed]` than this was built from.
+    /// Whether `cfg` has other sources or `[embed]` (in effect) than this was built from.
     pub fn differs_from(&self, cfg: &config::Config) -> bool {
-        self.sources != cfg.sources || self.embed_cfg != cfg.embed
+        self.sources != cfg.sources || self.embed_cfg.as_ref() != Some(&cfg.embed_in_effect())
     }
 
     /// `(files, chunks)` indexed for the source; `None` if never indexed.

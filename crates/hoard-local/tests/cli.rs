@@ -5,6 +5,7 @@ use std::process::{Command, Output};
 fn hoard(home: &std::path::Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hoard"))
         .env("HOARD_HOME", home)
+        .env("HOARD_EMBED", "none")
         .args(args)
         .output()
         .unwrap()

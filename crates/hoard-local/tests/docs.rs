@@ -271,6 +271,7 @@ fn unreadable_and_textless_documents_are_skipped_and_logged() {
     let hoard = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_hoard"))
             .env("HOARD_HOME", home.path())
+            .env("HOARD_EMBED", "none")
             .args(args)
             .output()
             .unwrap()

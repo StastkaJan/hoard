@@ -23,6 +23,21 @@ impl Local {
                     || format!("{:?}", m.model).eq_ignore_ascii_case(name)
             })
             .ok_or_else(|| format!("local: unknown model {name}"))?;
+        // fastembed's hf-hub cache layout: `models--<org>--<name>`.
+        if !dir
+            .join(format!("models--{}", info.model_code.replace('/', "--")))
+            .exists()
+        {
+            let size = match info.model_code.as_str() {
+                super::DEFAULT_LOCAL_MODEL => " (~640 MB)",
+                _ => "",
+            };
+            eprintln!(
+                "embed: downloading {}{size} once to {}; for keyword search only, set `[embed] provider = \"none\"` in config.toml",
+                info.model_code,
+                dir.display()
+            );
+        }
         let model = TextEmbedding::try_new(
             TextInitOptions::new(info.model.clone())
                 .with_cache_dir(dir.to_path_buf())

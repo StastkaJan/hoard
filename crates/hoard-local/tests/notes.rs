@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 fn hoard(home: &Path, args: &[&str]) -> String {
     let o = Command::new(env!("CARGO_BIN_EXE_hoard"))
         .env("HOARD_HOME", home)
+        .env("HOARD_EMBED", "none")
         .args(args)
         .output()
         .unwrap();
@@ -21,6 +22,7 @@ fn hoard(home: &Path, args: &[&str]) -> String {
 fn session(home: &Path, msgs: &[Value]) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_hoard"))
         .env("HOARD_HOME", home)
+        .env("HOARD_EMBED", "none")
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

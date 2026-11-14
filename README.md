@@ -23,7 +23,7 @@ Works with any MCP client (Claude Code, Codex, Cursor, Cline, claude.ai). Single
 cargo install --path crates/hoard-local     # → `hoard` (or: cargo build --release -p hoard-local)
 hoard add ~/projects/my-app                 # kind code; --kind knowledge|both
 hoard add ~/projects/my-notes --kind knowledge
-hoard index                                 # keyword only until [embed] is set in ~/.hoard/config.toml
+hoard index                                 # first run downloads the embedding model (~640 MB) to ~/.hoard/models
 hoard search "where is the config loaded"
 claude mcp add -s user hoard -- hoard mcp   # agents over stdio
 hoard serve                                 # HTTP MCP + web UI on 127.0.0.1:7777 (prints the URL with its token)
@@ -38,3 +38,5 @@ claude mcp add -s user --transport http hoard-remote https://<remote>/mcp \
   --header "Authorization: Bearer $(cat ~/.hoard/mcp-token)"
 ```
 State lives in `$HOARD_HOME` (default `~/.hoard`).
+
+Semantic search uses a local model (`jinaai/jina-embeddings-v2-base-code`) by default. The first index embeds every chunk at roughly 6 chunks/s on CPU, so start with one small source. For keyword search only (nothing downloaded), put `[embed]` + `provider = "none"` in `~/.hoard/config.toml`. `hoard eval` uses the same config; `hoard eval --mode bm25` scores keyword search without loading a model.

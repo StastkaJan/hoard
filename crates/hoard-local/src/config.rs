@@ -16,7 +16,7 @@ pub fn hoard_home() -> PathBuf {
 pub struct Config {
     #[serde(default, rename = "source")]
     pub sources: Vec<Source>,
-    /// Missing means keyword-only (nothing is downloaded until a provider is chosen).
+    /// Missing means the local default model; read it via [`Config::embed_in_effect`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed: Option<Embed>,
     /// Where `hoard push` / `hoard pull` go.
@@ -76,7 +76,7 @@ pub fn read_token(path: &str) -> Result<String, String> {
 }
 
 /// `[embed]`. Secrets never live here: `api_key_env` names the env var holding the key.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Embed {
     /// `local`, `ollama`, `openai` or `none`.
@@ -95,6 +95,19 @@ pub struct Embed {
 }
 
 impl Config {
+    /// The `[embed]` in effect: a missing section is `provider = "local"` (the default model);
+    /// `HOARD_EMBED=none` forces keyword only (tests, so they never download a model).
+    pub fn embed_in_effect(&self) -> Embed {
+        let provider = |p: &str| Embed {
+            provider: p.into(),
+            ..Embed::default()
+        };
+        if std::env::var("HOARD_EMBED").is_ok_and(|v| v == "none") {
+            return provider("none");
+        }
+        self.embed.clone().unwrap_or_else(|| provider("local"))
+    }
+
     /// A missing file is an empty config.
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
@@ -200,5 +213,21 @@ mod tests {
         assert!(cfg.remove("b").unwrap_err().contains("no source named b"));
         cfg.remove("a").unwrap();
         assert!(cfg.sources.is_empty());
+    }
+
+    #[test]
+    fn missing_embed_section_means_local_default() {
+        // Unit tests run without HOARD_EMBED; the env override is covered by the CLI tests.
+        if std::env::var_os("HOARD_EMBED").is_some() {
+            return;
+        }
+        let e = Config::default().embed_in_effect();
+        assert_eq!((e.provider.as_str(), e.model), ("local", None));
+        // ...and saving never writes the default into the user's file.
+        assert!(
+            !toml::to_string(&Config::default())
+                .unwrap()
+                .contains("embed")
+        );
     }
 }

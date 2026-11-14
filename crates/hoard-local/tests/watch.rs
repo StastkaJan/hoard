@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 fn hoard(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hoard"))
         .env("HOARD_HOME", home)
+        .env("HOARD_EMBED", "none")
         .args(args)
         .output()
         .unwrap()
@@ -28,6 +29,7 @@ impl Proc {
     fn spawn(home: &Path, args: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_hoard"))
             .env("HOARD_HOME", home)
+            .env("HOARD_EMBED", "none")
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

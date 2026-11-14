@@ -372,7 +372,7 @@ fn print_hits(files: &[FileHits], json: bool) -> Result<(), String> {
 
 /// Indexes the eval sources into `$HOARD_HOME/eval.db` (never the user's index) and scores
 /// the ranked file paths of each query, searched within its own source, with the
-/// `[embed]` provider of `$HOARD_HOME/config.toml`.
+/// `[embed]` provider of `$HOARD_HOME/config.toml` (none for `--mode bm25`).
 fn run_eval(file: &Path, mode: Mode) -> Result<(), String> {
     let set = std::fs::read_to_string(file)
         .map_err(|e| e.to_string())
@@ -394,7 +394,11 @@ fn run_eval(file: &Path, mode: Mode) -> Result<(), String> {
             push: false,
         })
         .collect();
-    let embed = Config::load(&config::hoard_home().join("config.toml"))?.embed;
+    // bm25 scores keyword search only, so it never loads (or downloads) a model.
+    let embed = match mode {
+        Mode::Bm25 => None,
+        _ => Some(Config::load(&config::hoard_home().join("config.toml"))?.embed_in_effect()),
+    };
     let mut svc =
         Services::open(sources, &config::hoard_home().join("eval.db"))?.with_embed_config(embed);
     let results = svc.index(None)?;
