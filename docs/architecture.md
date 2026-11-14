@@ -13,7 +13,7 @@ Rust workspace, modular monolith per host. One wasm-safe core holds everything h
                                           │  SQLite file │ ─writes─► ~/.hoard/kb (git, proposals)
                                           └──────┬───────┘ ─opt───► Ollama / OpenAI-compatible embeddings
                                      hoard push  │  ▲ hoard pull
-                                   (chunks, HTTPS)│  │ (approved proposals, Worker only)
+                                   (chunks, HTTPS)│  │ (approved proposals, any remote)
                                                   ▼  │
  claude.ai / phone ───MCP HTTPS───┐       ┌──────────────────────────────┐  one of:
  Browser ──────── https://… ──────┴──────►│ remote                       │  hoard serve --public (any host, SQLite, git)
@@ -25,32 +25,35 @@ Rust workspace, modular monolith per host. One wasm-safe core holds everything h
 ```
 crates/
   hoard-core/            lib, no I/O, builds for native + wasm32-unknown-unknown
-    model.rs             Source, File, Chunk, Symbol, Ref, Note, Proposal, Hit
-    ports.rs             traits: Index (keyword/vector/symbol/file/note/proposal queries), Embedder; Caps { git, fs }
+    model.rs             Source, File, Chunk, Symbol, Ref, Note, Proposal
+    ports.rs             traits: Backend (what a host provides to the surfaces: search, read, symbols, notes, history, proposals), Embedder; Caps { git, fs }
     query.rs             query analyzer: identifiers (camelCase, snake_case, a.b), quoted phrases, words
-    rank.rs              RRF fusion, boosts, grouping, expansion, token-budget trim
-    search.rs            pipeline over ports (same code on every host)
-    mcp/                 JSON-RPC 2.0, tool/prompt/resource defs, dispatch → ports
+    rank.rs              RRF fusion, boosts, grouping, expansion, token-budget trim (same ranking on every host)
+    mcp.rs               JSON-RPC 2.0, tool/prompt defs, dispatch → ports
+    notes.rs             frontmatter, links, skills/tones as prompts, proposal path rules
+    eval.rs              eval set parsing, Recall@k / MRR
     api.rs               web/JSON API handlers (search, file, note, proposals) → ports
     sync.rs              push/pull wire types + handlers over ports (manifest diff, file batch apply, proposals) — served by every remote
     secrets.rs           secret-file and secret-line patterns
-    diff.rs              unified diff for proposal review
-    web/                 index.html, app.js, style.css (include_str!, no build step)
+    web.rs, web/         index.html, app.js, style.css (include_str!, no build step) + response headers
   hoard-local/           bin `hoard`
-    compose.rs           composition root: builds every service once from config
+    main.rs              CLI (clap)
+    compose.rs           composition root: builds every service once from config; `Services` implements `Backend` (search pipeline, indexing); compose/sync.rs: `SyncStore`, push/pull replay
     config.rs            ~/.hoard/config.toml, sources registry
-    ingest/              walker (ignore crate) → secret filter → hasher → chunker → embedder → store; watcher (notify)
-      chunk/             treesitter.rs, markdown.rs, lines.rs (plain functions, dispatch by language in chunk_text)
+    sources.rs           walker (ignore crate): ignore rules, size caps, binaries, secret paths
+    indexer.rs           indexer lock (`index.lock`) + watcher (notify)
+    ingest/              read/ (PDF, DOCX, HTML → text), language + test-path detection
+      chunk/             treesitter.rs, markdown.rs, document.rs, lines.rs (plain functions, dispatch by language in chunk_text)
       symbols.rs         tree-sitter tag queries → defs/refs; repo map ranking
-    embed/               local ONNX, ollama, openai-compatible, none  (impl core::Embedder)
-    store/               rusqlite (bundled, FTS5) + sqlite-vec; schema, migrations (impl core::Index)
+    embed/               local ONNX (local.rs), Ollama + OpenAI-compatible (http.rs), none  (impl core::Embedder)
+    store/               rusqlite (bundled, FTS5) + sqlite-vec; schema, migrations
     git.rs               log/blame; KB proposals (plumbing commit on a temp index, branch, merge) — shells out to `git`
     guard.rs             realpath + prefix check against source roots
     remote.rs            push/pull client (HTTPS, admin token); works against any remote
-    surfaces/            cli.rs (clap), mcp_stdio.rs, http.rs (own blocking HTTP/1.1 on std::net + httparse: per-request deadline, Content-Length only, caps checked before reading; worker pool, one `Services` per worker: /mcp, /api, /; `--public` adds /sync/* + public_host check)
+    surfaces/            mcp_stdio.rs, http.rs (own blocking HTTP/1.1 on std::net + httparse: per-request deadline, Content-Length only, caps checked before reading; worker pool, one `Services` per worker: /mcp, /api, /; `--public` adds /sync/* + public_host check)
   hoard-worker/          cdylib, workers-rs — the only Cloudflare-specific crate; delete it to drop Cloudflare
     lib.rs               router: /mcp, /api/*, /sync/*, / (static UI from core)
-    d1.rs                impl core::Index over D1 (FTS5) + Vectorize
+    d1.rs                impl core::ports::Backend + sync::SyncStore over D1 (FTS5) + Vectorize
     vectorize.rs         wasm-bindgen extern for the Vectorize binding (workers-rs has none)
     ai.rs                impl core::Embedder over Workers AI binding
     auth.rs              bearer tokens (constant-time compare)
@@ -67,12 +70,12 @@ Same logical tables in SQLite and D1. All tables `STRICT`, `PRAGMA foreign_keys 
 ```sql
 source(id INTEGER PK, name TEXT UNIQUE, root, kind CHECK (kind IN ('code','knowledge','both')),
        writable, auto_approve, push, created_at)
-file(id PK, source_id → source ON DELETE CASCADE, path, lang, hash, mtime, is_test, indexed_at,
+file(id PK, source_id → source ON DELETE CASCADE, path, lang, hash, is_test, indexed_at,
      content NULL)                       -- UNIQUE(source_id, path); content only for pushed sources on a remote
 chunk(id PK, file_id → file ON DELETE CASCADE, ord, kind, symbol, start_line, end_line, content)
                                          -- UNIQUE(file_id, ord); neighbours are ord ± 1
 chunk_fts                                -- FTS5 contentless-delete (content='', contentless_delete=1) over content, symbol, path; triggers on chunk insert/update (path copied from file) and delete by rowid. Not external content: cascaded deletes cannot reliably supply the old path. Needs SQLite ≥ 3.43; D1 support checked in v1.1 spike 5.0
-chunk_vec                                -- SQLite hosts only, sqlite-vec(chunk_id, embedding float[N]); AFTER DELETE trigger on chunk removes the row
+chunk_vec                                -- SQLite hosts only, sqlite-vec vec0(rowid = chunk id, embedding float[N]), created when the model's dim is known; AFTER DELETE trigger on chunk removes the row
 symbol(id PK, file_id → file ON DELETE CASCADE, name, kind, parent, signature, start_line, end_line, doc)
 ref(id PK, file_id → file ON DELETE CASCADE, name, line, ctx)          -- name-match references
 note(file_id PK → file ON DELETE CASCADE, title, type, tags_json, meta_json)   -- meta_json = whole frontmatter
@@ -85,19 +88,19 @@ meta(key PK, value)                      -- schema version, embed model id + dim
 Re-indexing a file = one transaction: delete the `file` row's children (cascade + triggers), insert new. Embedding model id in `meta`; mismatch → rebuild vectors only. On SQLite hosts that means rebuilding `chunk_vec`; on the Worker a Vectorize index's dimension is fixed at creation, so a model change means a new index and a binding switch.
 Vectorize ids: first 32 hex chars of `blake3(source/path#ord)` (ids are length-limited). Metadata `source`, `kind`, `lang`, `is_test` with metadata indexes created at deploy so filters work.
 
-## Retrieval pipeline (`hoard-core::search`)
+## Retrieval pipeline (`hoard-core::query` + `rank`; candidates gathered by the host, locally `compose.rs`)
 1. **Analyze query** — identifiers, quoted phrases, significant words.
 2. **Candidates** — keyword top 50 (FTS5 BM25) + vector top 50 + exact `symbol.name` hits. Filters (`sources`, `kind`, `lang`) applied inside each candidate query; tests stay candidates and are down-ranked unless `include_tests`.
-3. **Fuse** — Reciprocal Rank Fusion (k = 60). Boosts: exact identifier in chunk/symbol, definition over reference, src over tests, `type: decision|gotcha` notes slightly up for "why" questions.
+3. **Fuse** — Reciprocal Rank Fusion (k = 60). Boosts: exact identifier in chunk/symbol, definition over reference, src over tests. List weights: keyword 1, symbol 1, vector 2.
 4. **Rerank** — evaluated and dropped (plan 3.4): cross-encoders over the top 20 fused candidates did not beat fused order (best: jina-reranker-v1-turbo-en ties at Recall@5 1.00 / MRR 0.86 for +0.8 s/query; bge-reranker-base 1.00 / 0.77 for +2.3 s). Revisit only with an eval gain.
 5. **Shape** — group by file, add neighbour chunks (`ord ± 1`) or the header chunk when `expand`, trim to token budget, return `path:start-end`, symbol, score, snippet.
 
 ## Key flows
-- **Index (local)** — `git ls-files` when a repo, else walk with ignore rules → skip secret paths, binaries, files > 1 MB → redact secret lines → hash compare → chunk + symbols → batch embed → one transaction per file.
+- **Index (local)** — walk with ignore rules (`.gitignore`, `.ignore`, git excludes, repo or not) → skip secret paths, binaries, files > 1 MB → redact secret lines → hash compare → chunk + symbols → batch embed → one transaction per file.
 - **Watch** — `notify` per source, 1 s debounce, same per-file path.
-- **One indexer per machine** — every client session spawns its own `hoard mcp`, so several processes share one DB. The process holding an OS-level file lock (std `File::try_lock`, not a PID file, so a crashed holder releases it on every OS) on `~/.hoard/index.lock` is the indexer: it runs the watcher, background indexing and all index writes. Others open the DB read-write but write only proposal rows (short `BEGIN IMMEDIATE` transaction, `busy_timeout`); index writes, including reindex after an approve, happen only in the holder, which picks up approved merges through its watcher. Non-holders try the lock lazily on each request, so if the indexer exits the next active process takes over. With no indexer running, `search` returns keyword hits with a `partial: <sources>` line and a hint to run `hoard index`.
+- **One indexer per machine** — every client session spawns its own `hoard mcp`, so several processes share one DB. The process holding an OS-level file lock (std `File::try_lock`, not a PID file, so a crashed holder releases it on every OS) on `~/.hoard/index.lock` is the indexer: it runs the watcher, background indexing and all index writes. Others open the DB read-write but write only proposal rows (short `BEGIN IMMEDIATE` transaction, `busy_timeout`); index writes, including reindex after an approve, happen only in the holder, which picks up approved merges through its watcher. Non-holders try the lock lazily on each request, so if the indexer exits the next active process takes over. While the holder's first index of a searched source is still empty, `search` adds a `partial: <source> (0 files yet)` line; with nothing indexed and no indexer it answers with a hint to run `hoard index`.
 - **Propose (owner host)** — for sources whose root is on this host's disk (Local, or a Server's own sources): guard path inside the KB → branch `proposal/<ulid>` from main built with plumbing on a temporary index (no checkout, no hooks or filters) → commit (author = MCP client name, `Hoard-Proposal: <id>` trailer) → `proposal` row. Approve = merge to main + reindex. Reject = delete branch.
-- **Push** — per source: `POST /sync/manifest {source, [(path, hash)]}` → remote answers `{need: [path], delete: [path]}` → client sends `POST /sync/files` in batches (`batch_files`, default 50 — CF5) `{file, content, chunks, symbols, refs, note}` → `core::sync` applies it through `Index` + `Embedder`. Idempotent on `(source, path, hash)`; safe to re-run after a failure.
+- **Push** — per source: `POST /sync/manifest {source, [(path, hash)]}` → remote answers `{need: [path], delete: [path]}` → client sends `POST /sync/files` in batches (`batch_files`, default 50 — CF5) `{file, content, chunks, symbols, refs, note}` → `core::sync` applies it through `SyncStore` + the remote's embedder. Idempotent on `(source, path, hash)`; safe to re-run after a failure.
   - Server adapter: one SQLite transaction per batch, local embedder.
   - Worker adapter: one D1 `batch()` per request (counts as one query against the per-invocation limit; one row per statement because of the 100-bound-parameter cap), Workers AI in a few calls, one Vectorize upsert (≤ 1000), then delete stale vector ids.
 - **Propose (pushed source, any remote)** — a pushed source belongs to the machine that pushed it, so no remote (Server or Worker) commits to git for it. Guard path against the source's known files/KB prefix → `proposal` row with full content + `base_hash`. Review in the web UI marks `approved|rejected`.
@@ -141,7 +144,7 @@ Cloudflare items below are contained in `hoard-worker` unless tagged with a CF i
 
 ## Security (STRIDE-lite)
 - **Local HTTP** bound to `127.0.0.1`; random token in `~/.hoard/token` required for HTTP MCP + API (`hoard serve` prints `http://127.0.0.1:7777/#token=…`; the UI keeps it in `sessionStorage` and sends it as a bearer token); `Host` header must be `127.0.0.1`/`localhost` (blocks DNS rebinding).
-- **Approve/reject over HTTP** (`POST /api/proposals/<id>/approve|reject`, for the web UI) are never MCP tools; locally the one token allows them (local agents could run `hoard review` anyway), but `--public` (4.4) must require the admin token for them.
+- **Approve/reject over HTTP** (`POST /api/proposals/<id>/approve|reject`, for the web UI) are never MCP tools; locally the one token allows them (local agents could run `hoard review` anyway), but `--public` requires the admin token for them.
 - **Server** (`hoard serve --public`): refuses to start without `public_host` and both tokens; same two-token split as the Worker; `Host` must equal `public_host`; plain HTTP is meant to sit behind a TLS reverse proxy (Caddy, nginx) — document, do not reimplement TLS.
 - **Worker** two secrets (`wrangler secret put`): `HOARD_MCP_TOKEN` (search, read, propose) and `HOARD_ADMIN_TOKEN` (sync, approve, reject). The web UI asks for the admin token once, keeps it in `sessionStorage`, sends it as a bearer token (no cookies, so no CSRF). Cloudflare Access in front is an optional extra layer, not the auth the Worker relies on (verifying Access JWTs would need an outbound JWKS fetch). No request reads anything before auth passes.
 - **Path traversal** local: realpath + prefix of a source root. Pushed sources on any remote: paths are keys, only exact known `(source, path)` rows are readable.

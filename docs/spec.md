@@ -64,21 +64,21 @@ Local works on its own. Server and Worker are both **remotes**: optional, fed by
 | `propose` | Create or edit a note → proposal. Params: `path`, `content` or `patch`, `reason`. The kb source starts empty and fills as proposals are approved. |
 | `sources` | Sources, index status, last indexed/pushed, counts; `kb` marked `(Hoard's knowledge base; proposals land here)`. |
 
-MCP **prompts**: every note with `type: skill` (description prefixed `Skill — fetch with prompts/get before working on this topic: `), and every `type: tone` note as `tone/<name>`, where `<name>` is frontmatter `name`, else the slug of its title (`tone/company-voice`), else the file stem (architecture "Tone guides"). Descriptions are one line, cut at a word boundary to ≤ 300 chars with `…`. MCP **resources**: `hoard://<source>/<path>`.
+MCP **prompts**: every note with `type: skill` (description prefixed `Skill — fetch with prompts/get before working on this topic: `), and every `type: tone` note as `tone/<name>`, where `<name>` is frontmatter `name`, else the slug of its title (`tone/company-voice`), else the file stem (architecture "Tone guides"). Descriptions are one line, cut at a word boundary to ≤ 300 chars with `…`. No MCP resources in v1 (`read` serves files).
 Each tool description says when to use it and gives one example query. Tools are listed from host **capabilities** (`git`, `fs`), never from "which host is this" — no tool that always errors.
 
 ## CLI
 ```
-hoard add <path> [--kind code|knowledge] [--name N] [--push] [--writable] [--auto-approve]
+hoard add <path> [--kind code|knowledge|both] [--name N] [--push] [--writable] [--auto-approve]
 hoard remove <name>          hoard sources
 hoard index [<name>] [--watch]
-hoard search <query> [--json] [-k N]
+hoard search <query> [--json] [-k N] [--source S] [--include-tests] [--expand]
 hoard review [list|show <id>|approve <id>|reject <id>]
 hoard mcp                     # stdio
 hoard serve [--port 7777] [--public [--bind 0.0.0.0:7777]]   # HTTP MCP + web UI (+ /sync/* when --public)
 hoard push [<name>]           # sync pushed sources to the remote
 hoard pull [--apply]          # approved remote proposals → local proposals for `hoard review` (--apply: merge, showing diffs)
-hoard eval [--mode bm25|vector|hybrid]
+hoard eval [--file eval/queries.yaml] [--mode bm25|vector|hybrid]
 ```
 
 ## Config (`~/.hoard/config.toml`)

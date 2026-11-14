@@ -1,4 +1,4 @@
-//! What a host must provide to the shared surfaces (MCP now; web API later).
+//! What a host must provide to the shared surfaces (MCP and the web API).
 
 use crate::model::{Note, Proposal, SourceKind, Symbol};
 use crate::rank::FileHits;

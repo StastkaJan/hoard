@@ -2,13 +2,16 @@
 
 Knowledge base + code intelligence for AI agents, served over MCP, CLI and a minimal web UI. Runs as a local Rust binary, as a self-hosted server (same binary, `serve --public`), or (v1.1) as a Cloudflare Worker fed by it. Start with `docs/spec.md`.
 
-## Commands (planned, not yet scaffolded)
-- **Check (run after every change):** `./check.sh` (fmt + clippy + tests + wasm build of `hoard-core`; Git Bash on Windows)
+## Commands
+- **Check (run after every change):** `./check.sh` (fmt + clippy + tests + wasm build of `hoard-core` + fitness greps; Git Bash on Windows)
 - Single test: `cargo test -p <crate> <name>`
+- CLI: `cargo run -p hoard-local -- <add|remove|sources|index|search|mcp|serve|push|pull|review|eval> …` (`--help` on each). State lives in `$HOARD_HOME` (default `~/.hoard`); point it at a temp dir when trying things.
+- Index + search: `hoard add <path> [--kind code|knowledge|both]`, `hoard index [<name>] [--watch]`, `hoard search <query>`
 - Run MCP (stdio): `cargo run -p hoard-local -- mcp`
-- Local HTTP + UI: `cargo run -p hoard-local -- serve`
+- Local HTTP + UI: `cargo run -p hoard-local -- serve` (remote: `serve --public`, then `hoard push` / `hoard pull` from the owning machine)
+- Proposals: `hoard review [list|show <id>|approve <id>|reject <id>]`
 - Worker dev (v1.1): `cd crates/hoard-worker && npx wrangler dev`
-- Eval: `cargo run -p hoard-local -- eval` (Recall@5 / MRR over `eval/queries.yaml`)
+- Eval: `cargo run --release -p hoard-local -- eval [--mode bm25|vector|hybrid]` (Recall@5 / MRR over `eval/queries.yaml`; index in `$HOARD_HOME/eval.db`; no `[embed]` = keyword only)
 
 ## Layout
 - `docs/`: spec, architecture, plan (progress file), `portability.md` (hosts + Cloudflare adaptation register), ADRs.

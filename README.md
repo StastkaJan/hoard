@@ -2,7 +2,7 @@
 
 > One knowledge base that gives your AI agents everything about your code and what you know about it.
 
-Status: **design** — docs only, no code yet.
+Status: **working v1** (Local + self-hosted Server, Milestones 0–4 and 6.1); not yet done: the claude.ai connector check (plan 4.6). The Cloudflare Worker is v1.1.
 
 - **Find**: hybrid keyword + semantic search over code and notes.
 - **Understand**: symbols, references, outlines, repo map, git history.
@@ -18,19 +18,23 @@ Works with any MCP client (Claude Code, Codex, Cursor, Cline, claude.ai). Single
 - [Self-hosting a Hoard server](docs/self-host.md) (`hoard serve --public` behind Caddy, `hoard push`/`pull`)
 - `hoard serve` prints `http://127.0.0.1:7777/#token=…`: terminal logs and scrollback contain the token, so treat them like the token file.
 
-## Planned quick start
+## Quick start
 ```sh
-hoard add ~/projects/my-app
+cargo install --path crates/hoard-local     # → `hoard` (or: cargo build --release -p hoard-local)
+hoard add ~/projects/my-app                 # kind code; --kind knowledge|both
 hoard add ~/projects/my-notes --kind knowledge
-hoard index
-claude mcp add -s user hoard -- hoard mcp
+hoard index                                 # keyword only until [embed] is set in ~/.hoard/config.toml
+hoard search "where is the config loaded"
+claude mcp add -s user hoard -- hoard mcp   # agents over stdio
+hoard serve                                 # HTTP MCP + web UI on 127.0.0.1:7777 (prints the URL with its token)
+hoard review                                # agent proposals: show <id> / approve <id> / reject <id>
 
-# optional remote, either:
-hoard serve --public            # on any server, behind a TLS proxy
-cd crates/hoard-worker && npx wrangler deploy   # or on Cloudflare (v1.1)
-
-hoard add ~/projects/my-notes --kind knowledge --push
-hoard push                      # to [remote].url
+# optional remote (docs/self-host.md): `hoard serve --public` on any server behind a TLS proxy;
+# the Cloudflare Worker follows in v1.1. On this machine, with [remote] in config.toml:
+hoard add ~/projects/team-notes --kind knowledge --push --writable
+hoard push                                  # changed files of push = true sources
+hoard pull                                  # proposals approved on the remote → `hoard review`
 claude mcp add -s user --transport http hoard-remote https://<remote>/mcp \
-  --header "Authorization: Bearer $HOARD_MCP_TOKEN"
+  --header "Authorization: Bearer $(cat ~/.hoard/mcp-token)"
 ```
+State lives in `$HOARD_HOME` (default `~/.hoard`).
