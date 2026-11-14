@@ -66,7 +66,7 @@ eval/                    queries.yaml + runner (`hoard eval`)
 **Why the core is I/O-free:** it must compile to `wasm32-unknown-unknown`, and it keeps ranking identical on every host so one eval covers all. tree-sitter, git, file walking and SQLite stay native-only in `hoard-local`; the Worker never parses code.
 
 ## Data model
-Same logical tables in SQLite and D1. All tables `STRICT`, `PRAGMA foreign_keys = ON` (v1.1 spike 5.0 checks that D1 accepts both). Deleting a source or file cascades, so per-file replace and `hoard remove` cannot leave orphans.
+Same logical tables in SQLite and D1. All tables `STRICT`, `PRAGMA foreign_keys = ON` (D1, local, spike 5.0: both enforced; D1 has foreign keys always on and ignores `PRAGMA foreign_keys = OFF`). Deleting a source or file cascades, so per-file replace and `hoard remove` cannot leave orphans.
 ```sql
 source(id INTEGER PK, name TEXT UNIQUE, root, kind CHECK (kind IN ('code','knowledge','both')),
        writable, auto_approve, push, created_at)
@@ -74,7 +74,7 @@ file(id PK, source_id → source ON DELETE CASCADE, path, lang, hash, is_test, i
      content NULL)                       -- UNIQUE(source_id, path); content only for pushed sources on a remote
 chunk(id PK, file_id → file ON DELETE CASCADE, ord, kind, symbol, start_line, end_line, content)
                                          -- UNIQUE(file_id, ord); neighbours are ord ± 1
-chunk_fts                                -- FTS5 contentless-delete (content='', contentless_delete=1) over content, symbol, path; triggers on chunk insert/update (path copied from file) and delete by rowid. Not external content: cascaded deletes cannot reliably supply the old path. Needs SQLite ≥ 3.43; D1 support checked in v1.1 spike 5.0
+chunk_fts                                -- FTS5 contentless-delete (content='', contentless_delete=1) over content, symbol, path; triggers on chunk insert/update (path copied from file) and delete by rowid. Not external content: cascaded deletes cannot reliably supply the old path. Needs SQLite ≥ 3.43; D1 (local, spike 5.0) accepts it with `porter unicode61` and all three triggers, including the cascade-fired delete
 chunk_vec                                -- SQLite hosts only, sqlite-vec vec0(rowid = chunk id, embedding float[N]), created when the model's dim is known; AFTER DELETE trigger on chunk removes the row
 symbol(id PK, file_id → file ON DELETE CASCADE, name, kind, parent, signature, start_line, end_line, doc)
 ref(id PK, file_id → file ON DELETE CASCADE, name, line, ctx)          -- name-match references
@@ -125,8 +125,10 @@ Agents that write PR texts (press releases, announcements, social posts, newslet
 ## Host traps
 Cloudflare items below are contained in `hoard-worker` unless tagged with a CF id (see `portability.md`).
 - (CF2) Workers futures are `!Send`: `core::ports` traits carry no `Send` bound. Local code never needs a `Send` future: `hoard serve` is a small blocking `std::net` server whose few worker threads each own a `Services` (it is `!Sync`: RefCells, one SQLite connection) and drive handlers with `pollster` — no async runtime.
-- Worker bundle limit is 64 MiB uncompressed (checked 2026-11-10); the check script prints the size. Keep heavy crates (tree-sitter, rusqlite, ort) out of `hoard-core` anyway: startup time grows with size.
-- workers-rs has D1 and Workers AI bindings but no Vectorize binding: call it through a small `wasm-bindgen` extern (`query`, `upsert`, `deleteByIds`).
+- Worker bundle limit is 64 MiB uncompressed (checked 2026-11-10); the check script prints the size. Spike 5.0 hello + D1/Vectorize/AI: 928 KB wasm after wasm-opt (308 KB gzip), 1.98 MB raw cargo output. Keep heavy crates (tree-sitter, rusqlite, ort) out of `hoard-core` anyway: startup time grows with size.
+- workers-rs (`worker` 0.9) has D1 and Workers AI bindings but no Vectorize binding: call it through a small `wasm-bindgen` extern (`query`, `upsert`, `deleteByIds`; `hoard-worker/src/vectorize.rs`). Take the binding with `Reflect::get` on `env`, not `Env::get_binding` (that checks a constructor name), and pass values through `serde_wasm_bindgen`'s `json_compatible` serializer (the default makes JS `Map`s, which arrive as empty objects).
+- D1 (local, spike 5.0): `STRICT`, `CHECK`, foreign keys (always on; `PRAGMA foreign_keys = OFF` is a silent no-op, `defer_foreign_keys` works), cascades, contentless-delete FTS5 + triggers and `bm25()` behave as in SQLite; `sqlite_version()` is refused (`not authorized`). Remote D1 not yet checked.
+- Local `wrangler dev --local` runs D1 but not Vectorize or Workers AI ("needs to be run remotely"); those need `remote = true` bindings and a Cloudflare login. Local dev reports `cpu_time_ms: 0`; measure CPU on a deploy.
 - Vectorize `topK` is ≤ 100 without metadata/values, ≤ 50 with them: query ids only, hydrate chunks from D1. Metadata indexes must exist before vectors are inserted, or those vectors are not filterable.
 - Workers Free: 10 ms CPU and 50 D1 queries per request, 500 MB D1. Assume Workers Paid for real use; keep per-request work small either way.
 - D1 has per-query and per-batch limits; sync batches stay small and every write path is idempotent.

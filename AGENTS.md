@@ -3,7 +3,7 @@
 Knowledge base + code intelligence for AI agents, served over MCP, CLI and a minimal web UI. Runs as a local Rust binary, as a self-hosted server (same binary, `serve --public`), or (v1.1) as a Cloudflare Worker fed by it. Start with `docs/spec.md`.
 
 ## Commands
-- **Check (run after every change):** `./check.sh` (fmt + clippy + tests + wasm build of `hoard-core` + fitness greps; Git Bash on Windows)
+- **Check (run after every change):** `./check.sh` (fmt + clippy + tests + wasm builds of `hoard-core` and `hoard-worker` + fitness greps; Git Bash on Windows)
 - Single test: `cargo test -p <crate> <name>`
 - CLI: `cargo run -p hoard-local -- <add|remove|sources|index|search|mcp|serve|push|pull|review|eval> …` (`--help` on each). State lives in `$HOARD_HOME` (default `~/.hoard`); point it at a temp dir when trying things.
 - Index + search: `hoard add <path> [--kind code|knowledge|both]`, `hoard index [<name>] [--watch]`, `hoard search <query>`

@@ -17,6 +17,12 @@ cargo test --workspace
 step "wasm build of hoard-core (CF1)"
 cargo build -p hoard-core --target wasm32-unknown-unknown
 
+step "wasm build of hoard-worker (release)"
+cargo build -p hoard-worker --target wasm32-unknown-unknown --release
+size=$(wc -c < target/wasm32-unknown-unknown/release/hoard_worker.wasm)
+echo "$size bytes raw (before wasm-bindgen + wasm-opt; Workers limit 64 MiB)"
+[ "$size" -le 67108864 ] || { echo "FAIL: worker wasm over 64 MiB"; exit 1; }
+
 step "fitness: web UI <= 30 KB (ADR 0005)"
 size=$(cat crates/hoard-core/web/* | wc -c); echo "$size bytes"; [ "$size" -le 30720 ] || { echo "FAIL: web/ over 30 KB"; exit 1; }
 

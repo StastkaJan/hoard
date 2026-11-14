@@ -1,0 +1,24 @@
+name = "hoard"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+# Needs worker-build 0.9 on PATH, e.g. repo-local:
+# cargo install worker-build --version 0.9.0 --locked --root target/tools; PATH=$PWD/target/tools/bin:$PATH
+command = "worker-build --release"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "hoard"
+# Placeholder for local dev; `wrangler d1 create hoard` prints the real id.
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[vectorize]]
+binding = "VECTORIZE"
+index_name = "hoard-spike"
+remote = true
+
+[ai]
+binding = "AI"
+remote = true
