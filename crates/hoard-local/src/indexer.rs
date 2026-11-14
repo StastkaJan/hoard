@@ -48,6 +48,14 @@ pub fn watch(svc: &mut Services, names: &[String]) -> Result<(), String> {
     let cfg_path = home.join("config.toml");
     let (tx, rx) = mpsc::channel();
     let (mut _watcher, mut roots) = start(&tx, svc, names, &home)?;
+    // config.toml may have changed between loading `svc` and watching it (e.g. a second
+    // `hoard mcp` registering kb): no event will come for that, so catch up once now.
+    if config::Config::load(&cfg_path).is_ok_and(|c| svc.differs_from(&c)) {
+        match reload(svc, names) {
+            Ok(()) => (_watcher, roots) = start(&tx, svc, names, &home)?,
+            Err(e) => eprintln!("watch: config: {e}"),
+        }
+    }
     while let Ok(first) = rx.recv() {
         let deadline = Instant::now() + DEBOUNCE;
         let mut events = vec![first];

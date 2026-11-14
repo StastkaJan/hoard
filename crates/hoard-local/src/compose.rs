@@ -140,6 +140,11 @@ impl Services {
         &self.sources
     }
 
+    /// Whether `cfg` has other sources or `[embed]` than this was built from.
+    pub fn differs_from(&self, cfg: &config::Config) -> bool {
+        self.sources != cfg.sources || self.embed_cfg != cfg.embed
+    }
+
     /// `(files, chunks)` indexed for the source; `None` if never indexed.
     pub fn counts(&self, source: &str) -> Result<Option<(i64, i64)>, String> {
         db(self.store.counts(source))
