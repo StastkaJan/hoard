@@ -4,15 +4,19 @@
 //! (MCP token: `/mcp` + read-only `/api`; admin token: also `/sync/*` and approve/reject), plain
 //! HTTP meant to sit behind a TLS reverse proxy.
 //!
-//! Blocking `tiny_http` with a few worker threads, each owning its own `Services`: `Services`
-//! is `!Sync` (RefCells, one SQLite connection) and the core futures are `!Send` (CF2), so no
-//! async runtime is needed; handlers are driven with `pollster`, as in `mcp_stdio`.
+//! A small blocking HTTP/1.1 server on `std::net` (`httparse` for the head): one accept loop
+//! hands sockets to a few workers, each owning its own `Services`: `Services` is `!Sync`
+//! (RefCells, one SQLite connection) and the core futures are `!Send` (CF2), so no async
+//! runtime is needed; handlers are driven with `pollster`, as in `mcp_stdio`. One request per
+//! connection (`Connection: close`), `Content-Length` bodies only, one deadline per request,
+//! and a body is never read (or allocated) before its declared length passed the route's cap.
 
-use std::io::{Read, Write};
-use std::sync::Mutex;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::compose::Services;
 use crate::config;
@@ -23,6 +27,11 @@ const MAX_BODY: usize = 1 << 20;
 const MAX_SYNC_BODY: usize = 64 << 20;
 /// Session id → MCP client name; the oldest is dropped beyond this.
 const MAX_SESSIONS: usize = 256;
+/// To read one request (head and body), and per write.
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// Request line plus headers.
+const MAX_HEAD: usize = 16 << 10;
+const MAX_HEADERS: usize = 64;
 
 /// What a request must match before anything is read.
 struct Gate {
@@ -75,46 +84,86 @@ impl Gate {
 }
 
 struct Shared {
-    server: Server,
     gate: Gate,
     sessions: Mutex<Vec<(String, String)>>,
 }
 
-type Resp = Response<std::io::Cursor<Vec<u8>>>;
+/// A parsed request head; the body is read only by [`Req::body`].
+struct Req<'a> {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    /// Declared `Content-Length` (0 if none; `u64::MAX` if it does not fit).
+    len: u64,
+    /// Bytes read past the head.
+    early: Vec<u8>,
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+struct Resp {
+    code: u16,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
+impl Resp {
+    fn with_header(mut self, k: &'static str, v: impl Into<String>) -> Self {
+        self.headers.push((k, v.into()));
+        self
+    }
+}
 
 /// Serves on loopback until the process is killed.
 pub fn serve(port: u16) -> Result<(), String> {
     let token = token()?;
-    let server = Server::http(("127.0.0.1", port)).map_err(|e| format!("serve: {e}"))?;
-    let port = server
-        .server_addr()
-        .to_ip()
-        .ok_or("serve: not an IP listener")?
-        .port();
+    #[cfg(windows)]
+    warn_outside_profile(&config::hoard_home());
+    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("serve: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let gate = Gate::loopback(port, token);
     let banner = format!("http://127.0.0.1:{port}/#token={}", gate.token);
-    run(server, gate, &banner)
+    run(listener, gate, &banner)
 }
 
 /// `hoard serve --public`: checks `[serve]` before binding; never prints a token.
 pub fn serve_public(bind: &str) -> Result<(), String> {
     let cfg = config::Config::load(&config::hoard_home().join("config.toml"))?;
     let gate = Gate::public(cfg.serve.as_ref())?;
-    let server = Server::http(bind).map_err(|e| format!("serve: {bind}: {e}"))?;
+    let listener = TcpListener::bind(bind).map_err(|e| format!("serve: {bind}: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let banner = format!(
-        "serving https://{} on {} (behind a TLS proxy)",
-        gate.hosts[0],
-        server.server_addr()
+        "serving https://{} on {addr} (behind a TLS proxy)",
+        gate.hosts[0]
     );
-    run(server, gate, &banner)
+    run(listener, gate, &banner)
 }
 
-fn run(server: Server, gate: Gate, banner: &str) -> Result<(), String> {
+/// On Windows the token file is only as private as `HOARD_HOME`'s inherited ACL.
+#[cfg(windows)]
+fn warn_outside_profile(home: &std::path::Path) {
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        && outside(home, std::path::Path::new(&profile))
+    {
+        eprintln!(
+            "warning: HOARD_HOME ({}) is outside %USERPROFILE%; other users may be able to read its token file",
+            home.display()
+        );
+    }
+}
+
+#[cfg(windows)]
+fn outside(home: &std::path::Path, profile: &std::path::Path) -> bool {
+    let low = |p: &std::path::Path| std::path::PathBuf::from(p.to_string_lossy().to_lowercase());
+    let home = std::path::absolute(home).unwrap_or_else(|_| home.into());
+    !low(&home).starts_with(low(profile))
+}
+
+fn run(listener: TcpListener, gate: Gate, banner: &str) -> Result<(), String> {
     let svcs = (0..WORKERS)
         .map(|_| Services::local())
         .collect::<Result<Vec<_>, _>>()?;
     let sh = Shared {
-        server,
         gate,
         sessions: Mutex::new(Vec::new()),
     };
@@ -122,25 +171,152 @@ fn run(server: Server, gate: Gate, banner: &str) -> Result<(), String> {
     std::io::stdout().flush().map_err(|e| e.to_string())?;
     // Start the background index now rather than on the first request.
     svcs[0].try_become_indexer();
+    let (tx, rx) = mpsc::sync_channel::<TcpStream>(64);
+    let rx = Mutex::new(rx);
     std::thread::scope(|s| {
         for svc in svcs {
-            let sh = &sh;
+            let (sh, rx) = (&sh, &rx);
             s.spawn(move || {
-                for mut req in sh.server.incoming_requests() {
+                loop {
+                    let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(stream) = next else { return };
                     // Lazy takeover, as in `hoard mcp`.
                     svc.try_become_indexer();
-                    let mut resp = respond(sh, &svc, &mut req);
-                    for (k, v) in hoard_core::web::HEADERS {
-                        resp.add_header(Header::from_bytes(k, v).unwrap());
-                    }
-                    if let Err(e) = req.respond(resp) {
-                        eprintln!("serve: {e}");
-                    }
+                    handle(sh, &svc, stream);
                 }
             });
         }
+        for conn in listener.incoming() {
+            match conn.map(|c| tx.send(c)) {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                Err(e) => eprintln!("serve: {e}"),
+            }
+        }
     });
     Ok(())
+}
+
+/// One request, one response, then close.
+fn handle(sh: &Shared, svc: &Services, mut stream: TcpStream) {
+    let _ = stream.set_write_timeout(Some(TIMEOUT));
+    let resp = match read_head(&mut stream) {
+        Ok(mut req) => respond(sh, svc, &mut req),
+        Err(Some(r)) => r,
+        Err(None) => return,
+    };
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        resp.code,
+        reason(resp.code),
+        resp.body.len()
+    );
+    let web = hoard_core::web::HEADERS.iter().map(|(k, v)| (*k, *v));
+    for (k, v) in web.chain(resp.headers.iter().map(|(k, v)| (*k, v.as_str()))) {
+        head += &format!("{k}: {v}\r\n");
+    }
+    head += "\r\n";
+    if let Err(e) = stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(&resp.body))
+    {
+        eprintln!("serve: {e}");
+        return;
+    }
+    // Closing with unread request bytes sends a RST that can destroy the reply in flight:
+    // signal the end, then discard what the client still sends, briefly.
+    let _ = stream.shutdown(Shutdown::Write);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut sink = [0u8; 8192];
+    while matches!(read_by(&mut stream, deadline, &mut sink), Ok(1..)) {}
+}
+
+/// One `read`, or `TimedOut` once `deadline` has passed.
+fn read_by(s: &mut TcpStream, deadline: Instant, buf: &mut [u8]) -> std::io::Result<usize> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    s.set_read_timeout(Some(left))?;
+    s.read(buf)
+}
+
+/// Reads and parses the head (at most `MAX_HEAD` bytes). `Err(None)`: the client went away
+/// or stalled; just close.
+fn read_head(stream: &mut TcpStream) -> Result<Req<'_>, Option<Resp>> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut buf = vec![0u8; MAX_HEAD];
+    let mut n = 0;
+    loop {
+        if n == MAX_HEAD {
+            return Err(Some(reply(431, "", false)));
+        }
+        match read_by(stream, deadline, &mut buf[n..]) {
+            Ok(0) | Err(_) => return Err(None),
+            Ok(k) => n += k,
+        }
+        let mut hs = [httparse::EMPTY_HEADER; MAX_HEADERS];
+        let mut r = httparse::Request::new(&mut hs);
+        let end = match r.parse(&buf[..n]) {
+            Ok(httparse::Status::Partial) => continue,
+            Ok(httparse::Status::Complete(end)) => end,
+            Err(httparse::Error::TooManyHeaders) => return Err(Some(reply(431, "", false))),
+            Err(_) => return Err(Some(reply(400, "", false))),
+        };
+        let headers: Vec<(String, String)> = r
+            .headers
+            .iter()
+            .map(|h| {
+                let v = String::from_utf8_lossy(h.value).trim().to_string();
+                (h.name.to_string(), v)
+            })
+            .collect();
+        let named = |n: &'static str| {
+            headers
+                .iter()
+                .filter(move |(k, _)| k.eq_ignore_ascii_case(n))
+        };
+        // Only Content-Length framing: a chunked body left unread would be the next request.
+        if named("Transfer-Encoding").next().is_some() {
+            return Err(Some(reply(501, "", false)));
+        }
+        let mut lens = named("Content-Length").map(|(_, v)| v.as_str());
+        let len = match (lens.next(), lens.next()) {
+            (None, _) => 0,
+            (Some(v), None) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
+                v.parse().unwrap_or(u64::MAX)
+            }
+            _ => return Err(Some(reply(400, "", false))),
+        };
+        return Ok(Req {
+            method: r.method.unwrap_or_default().to_string(),
+            url: r.path.unwrap_or_default().to_string(),
+            len,
+            early: buf[end..n].to_vec(),
+            headers,
+            stream,
+            deadline,
+        });
+    }
+}
+
+fn reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        _ => "",
+    }
 }
 
 /// `$HOARD_HOME/token`, created on first use (owner-only on Unix; on Windows the file inherits
@@ -174,38 +350,42 @@ fn eq_ct(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
-    req.headers()
+fn header<'a>(req: &'a Req, name: &str) -> Option<&'a str> {
+    req.headers
         .iter()
-        .find(|h| h.field.equiv(name))
-        .map(|h| h.value.as_str())
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
 }
 
 fn reply(code: u16, body: impl Into<Vec<u8>>, json: bool) -> Resp {
-    let r = Response::from_data(body.into()).with_status_code(code);
+    let r = Resp {
+        code,
+        headers: Vec::new(),
+        body: body.into(),
+    };
     match json {
-        true => r.with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+        true => r.with_header("Content-Type", "application/json"),
         false => r,
     }
 }
 
-fn respond(sh: &Shared, svc: &Services, req: &mut Request) -> Resp {
+fn respond(sh: &Shared, svc: &Services, req: &mut Req) -> Resp {
     let g = &sh.gate;
     // DNS rebinding: a page on another name resolving to 127.0.0.1 sends its own Host.
-    if !header(req, "Host").is_some_and(|h| g.hosts.iter().any(|a| a == h)) {
+    let host = header(req, "Host");
+    if !host.is_some_and(|h| g.hosts.iter().any(|a| a.eq_ignore_ascii_case(h))) {
         return reply(403, "", false);
     }
-    if header(req, "Origin").is_some_and(|o| !g.origins.iter().any(|a| a == o)) {
+    let origin = header(req, "Origin");
+    if origin.is_some_and(|o| !g.origins.iter().any(|a| a.eq_ignore_ascii_case(o))) {
         return reply(403, "", false);
     }
-    let url = req.url().to_string();
+    let url = req.url.clone();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     // The UI loads without the token; it sends it on every `/api` call.
     if let Some((ct, body)) = hoard_core::web::asset(path) {
-        return match req.method() {
-            Method::Get => {
-                reply(200, body, false).with_header(Header::from_bytes("Content-Type", ct).unwrap())
-            }
+        return match req.method.as_str() {
+            "GET" => reply(200, body, false).with_header("Content-Type", ct),
             _ => reply(405, "", false),
         };
     }
@@ -219,26 +399,30 @@ fn respond(sh: &Shared, svc: &Services, req: &mut Request) -> Resp {
         return reply(401, "", false);
     }
     // Writes (sync, approve/reject) need the admin token.
-    if !admin && (sync || (path != "/mcp" && *req.method() != Method::Get)) {
+    if !admin && (sync || (path != "/mcp" && req.method != "GET")) {
         return reply(403, "", false);
     }
     if sync {
-        let body = match read_body(req, MAX_SYNC_BODY) {
+        let body = match req.body(MAX_SYNC_BODY) {
             Ok(b) => b,
             Err(r) => return r,
         };
-        let method = req.method().as_str().to_string();
-        let (code, out) =
-            pollster::block_on(hoard_core::sync::handle(svc, &method, path, query, &body));
+        let (code, out) = pollster::block_on(hoard_core::sync::handle(
+            svc,
+            &req.method,
+            path,
+            query,
+            &body,
+        ));
         return reply(code, out, true);
     }
-    match (path, req.method()) {
-        ("/mcp", Method::Post) => mcp(sh, svc, req),
-        (_, Method::Get) if path != "/mcp" => {
+    match (path, req.method.as_str()) {
+        ("/mcp", "POST") => mcp(sh, svc, req),
+        (_, "GET") if path != "/mcp" => {
             let (code, body) = pollster::block_on(hoard_core::api::handle(svc, path, query));
             reply(code, body, true)
         }
-        (_, Method::Post) if path != "/mcp" => {
+        (_, "POST") if path != "/mcp" => {
             let (code, body) = pollster::block_on(hoard_core::api::post(svc, path));
             reply(code, body, true)
         }
@@ -247,8 +431,8 @@ fn respond(sh: &Shared, svc: &Services, req: &mut Request) -> Resp {
 }
 
 /// One JSON-RPC message in, one JSON response (or 202 for notifications) out.
-fn mcp(sh: &Shared, svc: &Services, req: &mut Request) -> Resp {
-    let body = match read_body(req, MAX_BODY) {
+fn mcp(sh: &Shared, svc: &Services, req: &mut Req) -> Resp {
+    let body = match req.body(MAX_BODY) {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -271,28 +455,36 @@ fn mcp(sh: &Shared, svc: &Services, req: &mut Request) -> Resp {
     };
     let r = reply(200, out, true);
     match session {
-        Some(id) => r.with_header(Header::from_bytes("Mcp-Session-Id", id).unwrap()),
+        Some(id) => r.with_header("Mcp-Session-Id", id),
         None => r,
     }
 }
 
-/// The UTF-8 body, at most `max` bytes (else 413).
-fn read_body(req: &mut Request, max: usize) -> Result<String, Resp> {
-    if req.body_length().is_some_and(|n| n > max) {
-        return Err(reply(413, "", false));
+impl Req<'_> {
+    /// The UTF-8 body, at most `max` bytes: a longer declared length is a 413 before anything
+    /// is read; only the declared bytes are read, by the request's deadline.
+    fn body(&mut self, max: usize) -> Result<String, Resp> {
+        if self.len > max as u64 {
+            return Err(reply(413, "", false));
+        }
+        let len = self.len as usize;
+        let expect = header(self, "Expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
+        if expect && len > self.early.len() {
+            let _ = self.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        let mut body = std::mem::take(&mut self.early);
+        body.truncate(len);
+        let mut have = body.len();
+        body.resize(len, 0);
+        while have < len {
+            match read_by(self.stream, self.deadline, &mut body[have..]) {
+                Ok(0) => return Err(reply(400, "", false)),
+                Ok(k) => have += k,
+                Err(_) => return Err(reply(408, "", false)),
+            }
+        }
+        String::from_utf8(body).map_err(|_| reply(400, "", false))
     }
-    let mut body = String::new();
-    let read = req
-        .as_reader()
-        .take(max as u64 + 1)
-        .read_to_string(&mut body);
-    if read.is_err() {
-        return Err(reply(400, "", false));
-    }
-    if body.len() > max {
-        return Err(reply(413, "", false));
-    }
-    Ok(body)
 }
 
 fn new_session(sh: &Shared, client: Option<&str>) -> Option<String> {
@@ -305,4 +497,17 @@ fn new_session(sh: &Shared, client: Option<&str>) -> Option<String> {
     }
     sessions.push((id.clone(), client.unwrap_or("").to_string()));
     Some(id)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::path::Path;
+
+    #[test]
+    fn home_outside_the_profile_is_flagged() {
+        let p = Path::new(r"C:\Users\ann");
+        assert!(!super::outside(Path::new(r"c:\users\ANN\.hoard"), p));
+        assert!(super::outside(Path::new(r"C:\Users\anna\.hoard"), p));
+        assert!(super::outside(Path::new(r"D:\hoard"), p));
+    }
 }

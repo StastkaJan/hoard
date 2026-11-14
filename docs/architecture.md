@@ -47,7 +47,7 @@ crates/
     git.rs               log/blame; KB proposals (plumbing commit on a temp index, branch, merge) — shells out to `git`
     guard.rs             realpath + prefix check against source roots
     remote.rs            push/pull client (HTTPS, admin token); works against any remote
-    surfaces/            cli.rs (clap), mcp_stdio.rs, http.rs (tiny_http, blocking worker pool, one `Services` per worker: /mcp, /api, /; `--public` adds /sync/* + public_host check)
+    surfaces/            cli.rs (clap), mcp_stdio.rs, http.rs (own blocking HTTP/1.1 on std::net + httparse: per-request deadline, Content-Length only, caps checked before reading; worker pool, one `Services` per worker: /mcp, /api, /; `--public` adds /sync/* + public_host check)
   hoard-worker/          cdylib, workers-rs — the only Cloudflare-specific crate; delete it to drop Cloudflare
     lib.rs               router: /mcp, /api/*, /sync/*, / (static UI from core)
     d1.rs                impl core::Index over D1 (FTS5) + Vectorize
@@ -102,6 +102,7 @@ Vectorize ids: first 32 hex chars of `blake3(source/path#ord)` (ids are length-l
   - Worker adapter: one D1 `batch()` per request (counts as one query against the per-invocation limit; one row per statement because of the 100-bound-parameter cap), Workers AI in a few calls, one Vectorize upsert (≤ 1000), then delete stale vector ids.
 - **Propose (pushed source, any remote)** — a pushed source belongs to the machine that pushed it, so no remote (Server or Worker) commits to git for it. Guard path against the source's known files/KB prefix → `proposal` row with full content + `base_hash`. Review in the web UI marks `approved|rejected`.
 - **Pull** — `GET /sync/proposals?status=approved` → for each: if main already has a commit with trailer `Hoard-Proposal: <id>`, skip to the ack; else local proposal branch + commit + merge carrying that trailer (same code as local approve; if `base_hash` ≠ current file hash, keep the branch and mark `conflict`) → `POST /sync/proposals/<id>/applied` (idempotent) → reindex → push. A crash between merge and ack cannot replay the merge.
+  The remote is not trusted with main: by default the branch only becomes a local `open` proposal for `hoard review`, and the ack (`applied`/`rejected`) waits for the owner's decision on a later pull (`--apply` merges at once, printing each diff); an existing `proposal/<id>` branch whose file differs from the remote's content is refused.
 
 ## Document sources — classic RAG over company documents (issue #1)
 Company documents (PDF, Word, HTML, plain text) need no source kind of their own: they are recognised by extension (`.pdf`, `.docx` in any source; `.html`/`.htm` in knowledge sources, since in code sources HTML is code) and indexed and searched like everything else. Hoard still does **retrieval only**: it returns cited chunks; the agent's own model writes the answer (spec: no answer generation).
@@ -120,7 +121,7 @@ Agents that write PR texts (press releases, announcements, social posts, newslet
 
 ## Host traps
 Cloudflare items below are contained in `hoard-worker` unless tagged with a CF id (see `portability.md`).
-- (CF2) Workers futures are `!Send`: `core::ports` traits carry no `Send` bound. Local code never needs a `Send` future: `hoard serve` is a blocking `tiny_http` server whose few worker threads each own a `Services` (it is `!Sync`: RefCells, one SQLite connection) and drive handlers with `pollster` — no async runtime.
+- (CF2) Workers futures are `!Send`: `core::ports` traits carry no `Send` bound. Local code never needs a `Send` future: `hoard serve` is a small blocking `std::net` server whose few worker threads each own a `Services` (it is `!Sync`: RefCells, one SQLite connection) and drive handlers with `pollster` — no async runtime.
 - Worker bundle limit is 64 MiB uncompressed (checked 2026-11-10); the check script prints the size. Keep heavy crates (tree-sitter, rusqlite, ort) out of `hoard-core` anyway: startup time grows with size.
 - workers-rs has D1 and Workers AI bindings but no Vectorize binding: call it through a small `wasm-bindgen` extern (`query`, `upsert`, `deleteByIds`).
 - Vectorize `topK` is ≤ 100 without metadata/values, ≤ 50 with them: query ids only, hydrate chunks from D1. Metadata indexes must exist before vectors are inserted, or those vectors are not filterable.
@@ -146,4 +147,5 @@ Cloudflare items below are contained in `hoard-worker` unless tagged with a CF i
 - **Path traversal** local: realpath + prefix of a source root. Pushed sources on any remote: paths are keys, only exact known `(source, path)` rows are readable.
 - **Secrets**: `.env*`/key/credential files are never indexed or pushed; lines matching a secret pattern are replaced with `[redacted]` before indexing, so the value never reaches the index, a remote, or `read`; each skip/redaction is logged by path (and line).
 - **Data leaving the machine** only for `push: true` sources, only to the configured remote URL.
+- **Proposal `author`** is advisory: the MCP client's self-declared name (`clientInfo.name`), not an identity.
 - **Lethal trifecta**: private data + agent-supplied input, but no outbound send (Local/Server: only the configured embedding endpoint; Worker: none). Keep it that way. Proposal content is untrusted: UI renders it with `textContent`, never `innerHTML`, never executes it.

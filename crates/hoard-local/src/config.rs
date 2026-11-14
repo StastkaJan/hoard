@@ -40,6 +40,9 @@ pub struct Remote {
     /// Files per `/sync/files` request (default 50).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_files: Option<usize>,
+    /// PEM file of the CA to trust instead of the built-in web roots (a private CA).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
 }
 
 /// `[serve]`: `hoard serve --public` refuses to start without all three.

@@ -207,7 +207,6 @@ async fn sources(b: &impl Backend) -> Reply {
             json!({
                 "name": s.name,
                 "kind": s.kind,
-                "root": s.root,
                 "files": files,
                 "chunks": chunks,
                 "indexing": s.indexing,

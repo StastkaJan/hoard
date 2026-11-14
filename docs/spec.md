@@ -77,7 +77,7 @@ hoard review [list|show <id>|approve <id>|reject <id>]
 hoard mcp                     # stdio
 hoard serve [--port 7777] [--public [--bind 0.0.0.0:7777]]   # HTTP MCP + web UI (+ /sync/* when --public)
 hoard push [<name>]           # sync pushed sources to the remote
-hoard pull                    # approved remote proposals → git on this machine
+hoard pull [--apply]          # approved remote proposals → local proposals for `hoard review` (--apply: merge, showing diffs)
 hoard eval [--mode bm25|vector|hybrid]
 ```
 
@@ -91,6 +91,7 @@ model = "..."                 # chosen by eval (open question 3)
 url = "https://hoard.example.com"
 token_file = "~/.hoard/remote-token"   # admin token of the remote
 batch_files = 50                       # files per /sync/files request (optional)
+ca_file = "~/.hoard/ca.pem"            # trust only this CA (optional; private CA)
 
 [serve]                       # only for `hoard serve --public`
 public_host = "hoard.example.com"      # allowed Host header

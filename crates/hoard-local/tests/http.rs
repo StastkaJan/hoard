@@ -347,3 +347,127 @@ fn serve_ui_and_review() {
     let merged = std::fs::read_to_string(home.path().join("kb/notes/yes.md")).unwrap();
     assert!(merged.contains("<b>x</b>"), "{merged}");
 }
+
+/// Raw bytes in, everything the server sent before closing out (`""` if it never answered).
+fn raw(s: &Serve, req: &[u8], wait: std::time::Duration) -> String {
+    let mut c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    c.set_read_timeout(Some(wait)).unwrap();
+    let _ = c.write_all(req);
+    let _ = c.shutdown(std::net::Shutdown::Write);
+    let mut out = Vec::new();
+    let _ = c.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn authed_get(s: &Serve, path: &str) -> String {
+    format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        s.port, s.token
+    )
+}
+
+/// Review #1: a declared length is checked against the cap before anything is read or
+/// allocated, so a huge one neither kills the server nor stalls it.
+#[test]
+fn serve_survives_a_huge_content_length() {
+    let home = tempfile::tempdir().unwrap();
+    let s = serve(home.path());
+    let wait = std::time::Duration::from_secs(30);
+    let huge = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 1152921504606846976\r\n\r\n",
+        s.port
+    );
+    let out = raw(&s, huge.as_bytes(), wait);
+    assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+    let authed = huge.replace(
+        "Content-Length",
+        &format!("Authorization: Bearer {}\r\nContent-Length", s.token),
+    );
+    let out = raw(&s, authed.as_bytes(), wait);
+    assert!(out.starts_with("HTTP/1.1 413"), "{out}");
+    let out = raw(&s, authed_get(&s, "/api/sources").as_bytes(), wait);
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+}
+
+/// Review #2: more connections than workers that stall (in the headers or the body) time out instead of
+/// holding every worker.
+#[test]
+fn serve_times_out_stalled_connections() {
+    let home = tempfile::tempdir().unwrap();
+    let s = serve(home.path());
+    let mut stalled = Vec::new();
+    // 5 stalled in the body (more than the workers), 2 in the headers.
+    for i in 0..7 {
+        let mut c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+        let head = match i < 5 {
+            true => format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: 5000\r\n\r\n{{",
+                s.port, s.token
+            ),
+            _ => format!(
+                "GET /api/sources HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n",
+                s.port
+            ),
+        };
+        c.write_all(head.as_bytes()).unwrap();
+        stalled.push(c);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let t = std::time::Instant::now();
+    let out = raw(
+        &s,
+        authed_get(&s, "/api/sources").as_bytes(),
+        std::time::Duration::from_secs(40),
+    );
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    assert!(t.elapsed().as_secs() < 25, "{:?}", t.elapsed());
+}
+
+/// Review #6: only `Content-Length` bodies; a chunked body is refused and never parsed as a
+/// second request.
+#[test]
+fn serve_refuses_chunked_bodies() {
+    let home = tempfile::tempdir().unwrap();
+    let s = serve(home.path());
+    let inner = authed_get(&s, "/api/sources").replace("Connection: close\r\n", "");
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{inner}\r\n0\r\n\r\n",
+        s.port,
+        inner.len()
+    );
+    let out = raw(&s, req.as_bytes(), std::time::Duration::from_secs(30));
+    assert_eq!(out.matches("HTTP/1.1 ").count(), 1, "{out}");
+    assert!(
+        out.starts_with("HTTP/1.1 501") || out.starts_with("HTTP/1.1 411"),
+        "{out}"
+    );
+}
+
+/// Review #5 and #9: `/api/sources` carries no absolute root; Host matches in any case.
+#[test]
+fn serve_hides_roots_and_ignores_host_case() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let proj = src.path().join("app");
+    std::fs::create_dir_all(&proj).unwrap();
+    hoard(home.path(), &["add", proj.to_str().unwrap()]);
+    let s = serve(home.path());
+    let auth = format!("Bearer {}", s.token);
+    let host = format!("LOCALHOST:{}", s.port);
+    let r = send(
+        &s,
+        "GET",
+        "/api/sources",
+        &[("Authorization", &auth), ("Host", &host)],
+        b"",
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = get(&s, "/api/sources");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()[0]["name"], "app", "{}", r.body);
+    assert!(r.json()[0].get("root").is_none(), "{}", r.body);
+    // As it would appear inside a JSON string.
+    let root = json!(src.path().to_string_lossy()).to_string();
+    let root = root.trim_matches('"');
+    assert!(!r.body.contains(root), "{}", r.body);
+}

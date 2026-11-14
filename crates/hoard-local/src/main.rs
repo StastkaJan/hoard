@@ -82,8 +82,12 @@ enum Command {
     },
     /// Send push = true sources to the [remote]
     Push { name: Option<String> },
-    /// Apply proposals approved on the [remote] to git here, then push
-    Pull,
+    /// Fetch proposals approved on the [remote] for `hoard review` here; ack decided ones
+    Pull {
+        /// Merge them at once (prints each diff) instead of holding them for review
+        #[arg(long)]
+        apply: bool,
+    },
     /// Review agent proposals (default: list the open ones)
     Review {
         #[command(subcommand)]
@@ -159,8 +163,8 @@ fn main() -> ExitCode {
         Command::Push { name } => Config::load(&cfg_path).and_then(|cfg| {
             hoard_local::remote::push(&mut Services::local()?, &cfg, name.as_deref())
         }),
-        Command::Pull => Config::load(&cfg_path)
-            .and_then(|cfg| hoard_local::remote::pull(&mut Services::local()?, &cfg)),
+        Command::Pull { apply } => Config::load(&cfg_path)
+            .and_then(|cfg| hoard_local::remote::pull(&mut Services::local()?, &cfg, apply)),
         Command::Review { action } => Services::local().and_then(|svc| review(svc, action)),
         Command::Eval { file, mode } => run_eval(
             &file,

@@ -495,6 +495,15 @@ pub fn diff(root: &Path, id: &str) -> Result<String, String> {
     git(root, &["diff", &format!("{base}...proposal/{id}"), "--"])
 }
 
+/// `rel` (relative to `root`) as committed on `proposal/<id>`; `None` if not there.
+pub fn branch_file(root: &Path, id: &str, rel: &str) -> Option<String> {
+    git(
+        root,
+        &["cat-file", "blob", &format!("proposal/{id}:./{rel}")],
+    )
+    .ok()
+}
+
 pub enum Merged {
     Done,
     /// Merge aborted; the branch is kept. Holds git's account of the conflict.

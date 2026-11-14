@@ -185,11 +185,17 @@ impl Services {
     }
 
     /// Replays an approved remote proposal into git here through the local proposal path.
-    /// `applied`: merged now, or earlier (the default branch has its `Hoard-Proposal` trailer,
-    /// so a crash between merge and ack never merges twice). `conflict`: the file changed since
-    /// `base_hash` or the merge conflicted; the branch is kept and the local row is `conflict`
-    /// for `hoard review`.
-    pub fn pull_one(&self, rp: &RemoteProposal) -> Result<&'static str, String> {
+    /// The remote is not trusted with main: by default the proposal becomes a local `open`
+    /// one for `hoard review` (`None`: nothing to ack yet); `apply` prints its diff and merges
+    /// it at once. `applied`: merged now, or earlier (the default branch has its
+    /// `Hoard-Proposal` trailer, so a crash between merge and ack never merges twice).
+    /// `conflict`: the file changed since `base_hash` or the merge conflicted; the branch is
+    /// kept and the local row is `conflict` for `hoard review`. `rejected`: rejected here.
+    pub fn pull_one(
+        &self,
+        rp: &RemoteProposal,
+        apply: bool,
+    ) -> Result<Option<&'static str>, String> {
         let src = self
             .sources
             .iter()
@@ -200,10 +206,29 @@ impl Services {
         let id =
             git::proposal_id(&rp.id).ok_or_else(|| format!("{:?} is not a proposal id", rp.id))?;
         if git::merged(root, &id)? {
-            return Ok("applied");
+            return Ok(Some("applied"));
         }
         let rel = notes::proposal_path(&rp.path)?;
-        if !git::branch_exists(root, &id) {
+        let local = db(self.store.proposal(&id))?;
+        if let Some(p) = &local {
+            if p.source != src.name || p.path != rel {
+                return Err(format!(
+                    "refused: local proposal {id} is for [{}] {}",
+                    p.source, p.path
+                ));
+            }
+            if p.status == "rejected" {
+                return Ok(Some("rejected"));
+            }
+        }
+        if git::branch_exists(root, &id) {
+            // Same id, other content: never review or merge what the remote did not send.
+            if git::branch_file(root, &id, &rel).as_deref() != Some(rp.content.as_str()) {
+                return Err(format!(
+                    "refused: branch proposal/{id} here holds other content than the remote's"
+                ));
+            }
+        } else if local.is_none() {
             let author = git::author(Some(&rp.author));
             let draft = git::Draft {
                 id: &id,
@@ -219,10 +244,19 @@ impl Services {
             };
             git::propose(&manual, &config::hoard_home().join("tmp"), &draft)?;
         }
+        if local.is_some() && !apply {
+            return Ok(None); // still waiting for `hoard review`
+        }
         let conflict = disk_hash(&src, &rel) != rp.base_hash
-            || matches!(git::merge(root, &id)?, git::Merged::Conflict(_));
-        if !conflict {
-            return Ok("applied");
+            || (apply && {
+                println!("{}", git::diff(root, &id)?);
+                matches!(git::merge(root, &id)?, git::Merged::Conflict(_))
+            });
+        if apply && !conflict {
+            if local.is_some() {
+                db(self.store.set_proposal_status(&id, "approved"))?;
+            }
+            return Ok(Some("applied"));
         }
         let row = Proposal {
             id: id.clone(),
@@ -230,14 +264,14 @@ impl Services {
             path: rel,
             reason: rp.reason.clone(),
             author: git::author(Some(&rp.author)),
-            status: "conflict".into(),
+            status: if conflict { "conflict" } else { "open" }.into(),
             created_at: 0,
         };
-        match db(self.store.proposal(&id))? {
+        match local {
             None => db(self.store.insert_proposal(&src, &row))?,
             Some(_) => drop(db(self.store.set_proposal_status(&id, "conflict"))?),
         }
-        Ok("conflict")
+        Ok(conflict.then_some("conflict"))
     }
 }
 
