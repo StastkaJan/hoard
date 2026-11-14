@@ -54,17 +54,17 @@ Local works on its own. Server and Worker are both **remotes**: optional, fed by
 ## MCP surface (small on purpose)
 | Tool | Purpose |
 |---|---|
-| `search` | Hybrid search across code + knowledge. Params: `query`, `sources?`, `kind? (code\|knowledge\|all)`, `lang?`, `path_glob?`, `include_tests?`, `limit≤20`, `expand?`. Returns grouped hits: `path:start-end`, symbol, score, snippet. |
+| `search` | Hybrid search across code + knowledge. Params: `query`, `sources?`, `kind? (code\|knowledge\|all)` (code = registered code repos including their docs, knowledge = note/document sources, all = both, default), `lang?`, `path_glob?`, `include_tests?`, `limit≤20`, `expand?`. Returns grouped hits: `path:start-end`, symbol, score, snippet. Constants and config values match by name; the description points to searching where a limit is used, or `references` on the function that takes it. A `partial: <source> (0 files yet)` line only when a source this search covers has 0 files and is being indexed. |
 | `symbol` | Definitions of a name (exact, then fuzzy): signature, path:range, parent, doc comment. |
-| `references` | Where a symbol is used, grouped by file. |
+| `references` | Lines that use a name (name-match only), grouped by file, each with its innermost enclosing definition from the symbol table (`287 in Services::index_under: …`). Hits in test files or a Rust `mod tests` are omitted and counted (`+N in tests`) unless `include_tests?`, then marked `[test]`. |
 | `outline` | Symbols of a file, or repo map of a source (token-budgeted). |
 | `read` | File or line range from a registered source (path-checked). |
-| `history` | git log / blame for a path or range. Listed only when the host has git. |
+| `history` | The last commits touching the whole file (hash, `YYYY-MM-DD HH:MM` in the author's zone, author, subject); with `start`/`end`, also blame for those lines. Listed only when the host has git. |
 | `note` | A note by path/title, with backlinks. |
-| `propose` | Create or edit a note → proposal. Params: `path`, `content` or `patch`, `reason`. |
-| `sources` | Sources, index status, last indexed/pushed, counts. |
+| `propose` | Create or edit a note → proposal. Params: `path`, `content` or `patch`, `reason`. The kb source starts empty and fills as proposals are approved. |
+| `sources` | Sources, index status, last indexed/pushed, counts; `kb` marked `(Hoard's knowledge base; proposals land here)`. |
 
-MCP **prompts**: every note with `type: skill`, and every `type: tone` note as `tone/<name>` (architecture "Tone guides"). MCP **resources**: `hoard://<source>/<path>`.
+MCP **prompts**: every note with `type: skill` (description prefixed `Skill — fetch with prompts/get before working on this topic: `), and every `type: tone` note as `tone/<name>`, where `<name>` is frontmatter `name`, else the slug of its title (`tone/company-voice`), else the file stem (architecture "Tone guides"). Descriptions are one line, cut at a word boundary to ≤ 300 chars with `…`. MCP **resources**: `hoard://<source>/<path>`.
 Each tool description says when to use it and gives one example query. Tools are listed from host **capabilities** (`git`, `fs`), never from "which host is this" — no tool that always errors.
 
 ## CLI
@@ -107,7 +107,7 @@ push = false
 
 ## Behaviour
 - When several `hoard mcp`/`serve` processes run on one machine, then exactly one (holder of the OS lock on `~/.hoard/index.lock`) runs the watcher and writes; the others read, and one of them takes over if the holder exits.
-- When an agent calls `search` before a source is indexed, then Hoard indexes in the background and answers from keyword search now, flagging `partial: true`.
+- When an agent calls `search` before a source is indexed, then Hoard indexes in the background and answers from keyword search now, with a `partial: <source> (0 files yet)` line naming each searched source still empty and being indexed.
 - When a file changes on disk, then its chunks and symbols are replaced within 5 s and nothing else is re-embedded.
 - When the embedding model changes, then vectors are rebuilt; FTS rows and symbols are kept.
 - When the query contains identifiers (`getUserById`, `parse_args`), then exact-match chunks and definitions rank first.

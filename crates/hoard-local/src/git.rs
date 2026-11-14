@@ -90,7 +90,7 @@ pub fn log(dir: &Path, rel: &str, limit: usize) -> Result<Vec<Commit>, String> {
         &[
             "log",
             &n,
-            "--date=short",
+            "--date=format:%Y-%m-%d %H:%M",
             "--format=%H%x1f%an%x1f%ad%x1f%s",
             "--",
             rel,
@@ -163,7 +163,7 @@ fn parse_blame(out: &str) -> Vec<BlameRun> {
     runs
 }
 
-/// `YYYY-MM-DD` of unix `secs` in time zone `tz` (`+0100`).
+/// `YYYY-MM-DD HH:MM` of unix `secs` in time zone `tz` (`+0100`).
 fn date(secs: i64, tz: &str) -> String {
     let off = match (tz.get(..1), tz.get(1..3), tz.get(3..5)) {
         (Some(sign), Some(h), Some(m)) => {
@@ -172,8 +172,10 @@ fn date(secs: i64, tz: &str) -> String {
         }
         _ => 0,
     };
+    let local = secs + off;
+    let (hh, mm) = (local.rem_euclid(86_400) / 3600, local.rem_euclid(3600) / 60);
     // Civil-from-days (H. Hinnant).
-    let z = (secs + off).div_euclid(86_400) + 719_468;
+    let z = local.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -181,7 +183,10 @@ fn date(secs: i64, tz: &str) -> String {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
+    format!(
+        "{:04}-{m:02}-{d:02} {hh:02}:{mm:02}",
+        yoe + era * 400 + i64::from(m <= 2)
+    )
 }
 
 /// First `hoard mcp` on a machine: `$HOARD_HOME/kb` becomes a git repo (branch `main`, one
@@ -666,13 +671,14 @@ mod tests {
 
     #[test]
     fn dates_in_author_time_zone() {
-        assert_eq!(date(0, "+0000"), "1970-01-01");
+        assert_eq!(date(0, "+0000"), "1970-01-01 00:00");
         // 2026-11-13 23:30 UTC is the 14th in Prague (+0100), still the 13th in New York.
         let t = 1_794_612_600;
-        assert_eq!(date(t, "+0000"), "2026-11-13");
-        assert_eq!(date(t, "+0100"), "2026-11-14");
-        assert_eq!(date(t, "-0500"), "2026-11-13");
-        assert_eq!(date(951_782_400, "+0000"), "2000-02-29");
+        assert_eq!(date(t, "+0000"), "2026-11-13 23:30");
+        assert_eq!(date(t, "+0100"), "2026-11-14 00:30");
+        assert_eq!(date(t, "-0500"), "2026-11-13 18:30");
+        assert_eq!(date(t, "+0545"), "2026-11-14 05:15");
+        assert_eq!(date(951_782_400, "+0000"), "2000-02-29 00:00");
     }
 
     #[test]

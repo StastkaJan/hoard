@@ -164,7 +164,8 @@ fn exact_then_fuzzy_refs_outline_and_cascade() {
             .all(|w| w[0].start_line <= w[1].start_line)
     );
 
-    let any_ref = s.references("append", None, 500).unwrap();
+    let (any_ref, in_tests) = s.references("append", None, false, 500).unwrap();
+    assert_eq!(in_tests, 0);
     assert_eq!(any_ref.len(), 5);
     assert!(
         any_ref
@@ -250,4 +251,58 @@ fn repo_map_divides_by_same_name_defs_and_skips_mod_tests() {
             "fn x() { go(); go(); new(); new(); }"
         ]
     );
+}
+
+#[test]
+fn references_carry_enclosing_definition_and_test_flag() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.upsert_source(&Source {
+        name: "r".into(),
+        root: "/r".into(),
+        kind: SourceKind::Code,
+        writable: false,
+        auto_approve: false,
+        push: false,
+    })
+    .unwrap();
+    let files = [
+        (
+            "a.rs",
+            false,
+            "struct S;\nimpl S {\n    fn go(&self) {\n        run();\n    }\n}\nfn top() { run(); }\nconst X: u8 = run();\n#[cfg(test)]\nmod tests {\n    fn t() { run(); }\n}\n",
+        ),
+        ("tests/b.rs", true, "fn it() { run(); }\n"),
+    ];
+    for (path, is_test, text) in files {
+        let (defs, refs) = symbols::extract(path, text);
+        let file = File {
+            source: "r".into(),
+            path: path.into(),
+            lang: "rust".into(),
+            hash: "h".into(),
+            is_test,
+        };
+        s.replace_file_with(&file, &[], &defs, &refs, None).unwrap();
+    }
+    let show = |hits: &[hoard_core::ports::RefHit]| -> Vec<String> {
+        hits.iter()
+            .map(|h| format!("{}:{} {:?} {}", h.path, h.line, h.enclosing, h.test))
+            .collect()
+    };
+    let (hits, in_tests) = s.references("run", None, false, 50).unwrap();
+    assert_eq!(in_tests, 2);
+    assert_eq!(
+        show(&hits),
+        [
+            "a.rs:4 Some(\"S::go\") false",
+            "a.rs:7 Some(\"top\") false",
+            "a.rs:8 Some(\"X\") false"
+        ]
+    );
+    let (hits, in_tests) = s.references("run", Some("r"), true, 50).unwrap();
+    assert_eq!(in_tests, 0);
+    let shown = show(&hits);
+    assert_eq!(shown.len(), 5);
+    assert_eq!(shown[3], "a.rs:11 Some(\"tests::t\") true", "{shown:?}");
+    assert_eq!(shown[4], "tests/b.rs:1 Some(\"it\") true");
 }

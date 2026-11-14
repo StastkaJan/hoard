@@ -92,28 +92,53 @@ impl Store {
         )
     }
 
-    /// References named exactly `name`, by source, path, line.
+    /// References named exactly `name`, by source, path, line, each with its innermost
+    /// enclosing definition and a test flag (test file, or inside a `mod tests`); without
+    /// `include_tests`, test references are left out and only counted.
     pub fn references(
         &self,
         name: &str,
         source: Option<&str>,
+        include_tests: bool,
         limit_n: usize,
-    ) -> Result<Vec<RefHit>> {
-        let mut st = self.db.prepare(
-            "SELECT src.name, f.path, r.line, r.ctx FROM ref r
-             JOIN file f ON f.id = r.file_id JOIN source src ON src.id = f.source_id
-             WHERE r.name = ?1 AND (?2 IS NULL OR src.name = ?2)
-             ORDER BY src.name, f.path, r.line LIMIT ?3",
-        )?;
-        st.query_map(params![name, source, limit(limit_n)], |r| {
-            Ok(RefHit {
-                source: r.get(0)?,
-                path: r.get(1)?,
-                line: r.get(2)?,
-                ctx: r.get(3)?,
-            })
-        })?
-        .collect()
+    ) -> Result<(Vec<RefHit>, usize)> {
+        // shortcut: test modules are found by the `tests` name, as in `map_rows`.
+        let refs = "WITH r AS (
+              SELECT src.name AS source, f.path, r.line, r.ctx,
+                (f.is_test OR EXISTS (SELECT 1 FROM symbol m WHERE m.file_id = r.file_id
+                   AND m.kind = 'module' AND m.name = 'tests'
+                   AND r.line BETWEEN m.start_line AND m.end_line)) AS test,
+                (SELECT coalesce(s.parent || '::', '') || s.name FROM symbol s
+                   WHERE s.file_id = r.file_id AND r.line BETWEEN s.start_line AND s.end_line
+                   ORDER BY s.end_line - s.start_line, s.start_line DESC LIMIT 1) AS enclosing
+              FROM ref r JOIN file f ON f.id = r.file_id JOIN source src ON src.id = f.source_id
+              WHERE r.name = ?1 AND (?2 IS NULL OR src.name = ?2))";
+        let mut st = self.db.prepare(&format!(
+            "{refs} SELECT source, path, line, ctx, enclosing, test FROM r
+             WHERE ?3 OR NOT test ORDER BY source, path, line LIMIT ?4"
+        ))?;
+        let hits = st
+            .query_map(params![name, source, include_tests, limit(limit_n)], |r| {
+                Ok(RefHit {
+                    source: r.get(0)?,
+                    path: r.get(1)?,
+                    line: r.get(2)?,
+                    ctx: r.get(3)?,
+                    enclosing: r.get(4)?,
+                    test: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        let omitted: i64 = if include_tests {
+            0
+        } else {
+            self.db.query_row(
+                &format!("{refs} SELECT count(*) FROM r WHERE test"),
+                params![name, source],
+                |r| r.get(0),
+            )?
+        };
+        Ok((hits, omitted.try_into().unwrap_or(0)))
     }
 
     /// Symbols of one file in line order (outer before inner on the same line).

@@ -234,10 +234,12 @@ pub fn prompts(notes: &[NoteHit]) -> Vec<Prompt> {
         let base = match named {
             Some(s) if valid(s) => s.to_string(),
             _ => {
+                let title = slug(&n.title);
                 let fallback = match n.kind.as_str() {
                     "skill" if h.path == "SKILL.md" || h.path.ends_with("/SKILL.md") => {
                         h.path.rsplit('/').nth(1).unwrap_or(h.source.as_str())
                     }
+                    "tone" if !title.is_empty() => title.as_str(),
                     _ => stem(&h.path),
                 };
                 let s: String = fallback
@@ -254,9 +256,19 @@ pub fn prompts(notes: &[NoteHit]) -> Vec<Prompt> {
                 if s.is_empty() { "prompt".into() } else { s }
             }
         };
+        let given = n.meta.get("description").and_then(Value::as_str);
         let (name, description) = match n.kind.as_str() {
-            "skill" => (base.to_string(), String::new()),
-            "tone" => (format!("tone/{base}"), format!("Tone guide: {}", n.title)),
+            "skill" => (
+                base.to_string(),
+                format!(
+                    "Skill — fetch with prompts/get before working on this topic: {}",
+                    given.unwrap_or(&base)
+                ),
+            ),
+            "tone" => (
+                format!("tone/{base}"),
+                given.map_or_else(|| format!("Tone guide: {}", n.title), str::to_string),
+            ),
             _ => continue,
         };
         let default = n.kind == "tone"
@@ -264,12 +276,7 @@ pub fn prompts(notes: &[NoteHit]) -> Vec<Prompt> {
             && !out.iter().any(|p| p.source == h.source && p.default);
         out.push(Prompt {
             name,
-            description: one_line(
-                n.meta
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&description),
-            ),
+            description: one_line(&description),
             source: h.source.clone(),
             path: h.path.clone(),
             kind: n.kind.clone(),
@@ -296,18 +303,36 @@ pub fn prompts(notes: &[NoteHit]) -> Vec<Prompt> {
     out
 }
 
-/// `s` with control characters dropped, whitespace collapsed, at most 300 chars.
+/// Lowercase ASCII letters and digits of `s`, other runs as one `-` (`Company Voice` ->
+/// `company-voice`).
+fn slug(s: &str) -> String {
+    s.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// `s` with control characters dropped and whitespace collapsed; over 300 chars it is cut
+/// at the last word boundary that leaves room for `…` (a single long word is cut hard).
 fn one_line(s: &str) -> String {
+    const MAX: usize = 300;
     let s: String = s
         .chars()
         .filter(|c| !c.is_control() || c.is_whitespace())
         .collect();
-    s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(300)
-        .collect()
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() <= MAX {
+        return s;
+    }
+    let head: String = s.chars().take(MAX - 1).collect();
+    // `head` ends exactly on a word when the next char is the space after it.
+    let cut = if s.chars().nth(MAX - 1) == Some(' ') {
+        head.len()
+    } else {
+        head.rfind(' ').filter(|&i| i > 0).unwrap_or(head.len())
+    };
+    format!("{}…", &head[..cut])
 }
 
 #[cfg(test)]
@@ -398,11 +423,32 @@ mod tests {
             ),
         ];
         let p = prompts(&notes);
+        let skill = "Skill — fetch with prompts/get before working on this topic: ";
         assert_eq!(p[0].name, "my-skill");
-        assert_eq!(p[0].description, "line two[0m end");
+        assert_eq!(p[0].description, format!("{skill}line two[0m end"));
+        // Invalid `name`, title falls back to the stem.
         assert_eq!(p[1].name, "tone/t");
         assert_eq!(p[2].name, "a.b_c/d-1");
-        assert_eq!(p[2].description.chars().count(), 300);
+        // A 400-char word after the prefix: cut at the word boundary before it.
+        assert_eq!(p[2].description, format!("{}…", skill.trim_end()));
+        assert_eq!(one_line(&"y".repeat(400)), format!("{}…", "y".repeat(299)));
+    }
+
+    #[test]
+    fn long_descriptions_cut_at_a_word() {
+        let long = "word ".repeat(100);
+        let notes = [hit(
+            "kb",
+            "s/SKILL.md",
+            &format!("---\ndescription: {long}\n---\n"),
+        )];
+        let d = &prompts(&notes)[0].description;
+        assert!(d.chars().count() <= 300 && d.ends_with(" word…"), "{d}");
+        assert_eq!(one_line("short \n text"), "short text");
+        assert_eq!(one_line(&"a ".repeat(150)), "a ".repeat(150).trim_end());
+        // 299 chars then a space: the cut keeps the whole last word.
+        let exact = format!("{} tail", "b".repeat(299));
+        assert_eq!(one_line(&exact), format!("{}…", "b".repeat(299)));
     }
 
     #[test]
@@ -481,14 +527,40 @@ mod tests {
                 "---\ntype: tone\ndefault: true\n---\n# Social\n",
             ),
             hit("other", "x/SKILL.md", "---\nname: a\n---\n"),
+            hit(
+                "kb",
+                "tones/cv.md",
+                "---\ntype: tone\ntitle: Company Voice!\n---\n",
+            ),
+            hit(
+                "kb",
+                "tones/x.md",
+                "---\ntype: tone\nname: brand\ntitle: Ignored\n---\n",
+            ),
         ];
         let p = prompts(&notes);
         let names: Vec<&str> = p.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
             names,
-            ["kb/a", "bee", "tone/press", "tone/social", "other/a"]
+            [
+                "kb/a",
+                "bee",
+                "tone/press",
+                "tone/social",
+                "other/a",
+                "tone/company-voice",
+                "tone/brand"
+            ]
         );
-        assert_eq!(p[0].description, "Does A");
+        assert_eq!(
+            p[0].description,
+            "Skill — fetch with prompts/get before working on this topic: Does A"
+        );
+        assert!(
+            p[1].description.ends_with("topic: bee"),
+            "{}",
+            p[1].description
+        );
         assert_eq!(p[2].applies_to, ["press-release", "social"]);
         assert_eq!(p[2].description, "Tone guide: Press");
         // Second default tone in a source is not honoured.

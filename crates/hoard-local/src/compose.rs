@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -40,8 +40,10 @@ pub struct Services {
     embed_warned: Cell<bool>,
     batch: usize,
     /// The background indexer thread (`try_become_indexer`), which owns `index.lock`; the
-    /// flag is set when its initial index has finished.
-    indexer: RefCell<Option<(JoinHandle<()>, Arc<AtomicBool>)>>,
+    /// flag is set when its initial index has finished; the list names the sources it has
+    /// finished so far.
+    #[allow(clippy::type_complexity)]
+    indexer: RefCell<Option<(JoinHandle<()>, Arc<AtomicBool>, Arc<Mutex<Vec<String>>>)>>,
     /// MCP `clientInfo.name`: the git author of this session's proposals.
     client: RefCell<Option<String>>,
     /// (source, path, byte hash) of documents whose extraction failed: not retried while unchanged.
@@ -155,6 +157,15 @@ impl Services {
         &mut self,
         name: Option<&str>,
     ) -> Result<Vec<Result<IndexReport, String>>, String> {
+        self.index_each(name, |_| {})
+    }
+
+    /// [`Self::index`], calling `finished` with each source name once it is done.
+    fn index_each(
+        &mut self,
+        name: Option<&str>,
+        mut finished: impl FnMut(&str),
+    ) -> Result<Vec<Result<IndexReport, String>>, String> {
         let picked: Vec<Source> = match name {
             None => self.sources.clone(),
             Some(n) => vec![
@@ -172,7 +183,14 @@ impl Services {
             }
         }
         self.prepare_vectors()?;
-        Ok(picked.iter().map(|s| self.index_source(s)).collect())
+        Ok(picked
+            .iter()
+            .map(|s| {
+                let r = self.index_source(s);
+                finished(&s.name);
+                r
+            })
+            .collect())
     }
 
     /// Brings `rels` (`/`-separated files or dirs under the root of `source`) in line with
@@ -188,7 +206,7 @@ impl Services {
     pub fn try_become_indexer(&self) {
         let mut slot = self.indexer.borrow_mut();
         // A thread that ended (e.g. config broken at start) released the lock: retry.
-        if slot.as_ref().is_some_and(|(t, _)| !t.is_finished()) {
+        if slot.as_ref().is_some_and(|(t, _, _)| !t.is_finished()) {
             return;
         }
         let lock = match indexer::try_lock() {
@@ -199,6 +217,16 @@ impl Services {
         eprintln!("indexer: holding lock");
         let done = Arc::new(AtomicBool::new(false));
         let flag = done.clone();
+        // Sources an earlier run already indexed count as finished: an empty one (kb) is
+        // simply empty, not pending, so `search` does not report it as partial.
+        let before: Vec<String> = self
+            .sources
+            .iter()
+            .filter(|s| self.counts(&s.name).is_ok_and(|c| c.is_some()))
+            .map(|s| s.name.clone())
+            .collect();
+        let finished = Arc::new(Mutex::new(before));
+        let list = finished.clone();
         let thread = std::thread::spawn(move || {
             // Owned here, so the lock is released whenever this thread ends.
             let _lock = lock;
@@ -206,7 +234,11 @@ impl Services {
                 Ok(svc) => svc,
                 Err(e) => return eprintln!("indexer: {e}"),
             };
-            let results = svc.index(None);
+            let results = svc.index_each(None, |name| {
+                list.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(name.into());
+            });
             flag.store(true, Ordering::Relaxed);
             for r in results.into_iter().flatten() {
                 match r {
@@ -221,7 +253,7 @@ impl Services {
                 eprintln!("indexer: {e}");
             }
         });
-        *slot = Some((thread, done));
+        *slot = Some((thread, done, finished));
     }
 
     fn index_source(&mut self, src: &Source) -> Result<IndexReport, String> {
@@ -472,7 +504,16 @@ impl Backend for Services {
                         .indexer
                         .borrow()
                         .as_ref()
-                        .is_some_and(|(t, done)| !t.is_finished() && !done.load(Ordering::Relaxed)),
+                        .is_some_and(|(t, done, list)| {
+                            // Pushed sources (root '') are never indexed here.
+                            !s.root.is_empty()
+                                && !t.is_finished()
+                                && !done.load(Ordering::Relaxed)
+                                && !list
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .contains(&s.name)
+                        }),
                 })
             })
             .collect()
@@ -491,9 +532,10 @@ impl Backend for Services {
         &self,
         name: &str,
         source: Option<&str>,
+        include_tests: bool,
         limit: usize,
-    ) -> Result<Vec<RefHit>, String> {
-        db(self.store.references(name, source, limit))
+    ) -> Result<(Vec<RefHit>, usize), String> {
+        db(self.store.references(name, source, include_tests, limit))
     }
 
     async fn outline(&self, source: &str, path: &str) -> Result<Vec<Symbol>, String> {

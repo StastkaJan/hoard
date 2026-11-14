@@ -107,13 +107,13 @@ fn tools(caps: Caps) -> Value {
     let mut tools = json!([
         {
             "name": "search",
-            "description": "Search code and notes of all registered sources (keyword, identifier and, when embeddings are on, meaning). Use it first to find where something is defined, handled or explained; then `read` for more lines. Each hit is `[source] path:start-end symbol` followed by a snippet. Example: {\"query\": \"where is parse_args handled\"}",
+            "description": "Search code and notes of all registered sources (keyword, identifier and, when embeddings are on, meaning). Use it first to find where something is defined, handled or explained; then `read` for more lines. Each hit is `[source] path:start-end symbol` followed by a snippet. Constants and config values match by name; to find a limit or default, search where it is used or call `references` on the function that takes it. Example: {\"query\": \"where is parse_args handled\"}",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Words, identifiers (getUserById, parse_args) or a question" },
                     "sources": { "type": "array", "items": { "type": "string" }, "description": "Only these source names (see `sources`); default all" },
-                    "kind": { "type": "string", "enum": ["code", "knowledge", "all"], "description": "Default all" },
+                    "kind": { "type": "string", "enum": ["code", "knowledge", "all"], "description": "Kind of source to search: code = registered code repos (including their docs), knowledge = note/document sources, all = both (default)" },
                     "include_tests": { "type": "boolean", "description": "Rank test files like other files; default false (tests down-ranked)" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "description": "Max hits, default 10" },
                     "expand": { "type": "boolean", "description": "Also return each hit's neighbouring chunks and its file header, within the same size budget; default false" }
@@ -152,12 +152,13 @@ fn tools(caps: Caps) -> Value {
         },
         {
             "name": "references",
-            "description": "Find where a name is used (call sites, `new X`, impls), grouped by file. Use it before changing a function, to see its callers. Matched by name only (confidence: name-match), so same-named symbols are not told apart. Example: {\"name\": \"parse_args\", \"source\": \"my-app\"}",
+            "description": "Find the lines that use a name, grouped by file, each with its enclosing function; tests omitted unless include_tests. Name-match only. Use it before changing a function, to see its callers; same-named symbols are not told apart. Example: {\"name\": \"parse_args\", \"source\": \"my-app\"}",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "One identifier, e.g. parse_args" },
                     "source": { "type": "string", "description": "Only this source; default all" },
+                    "include_tests": { "type": "boolean", "description": "Also list uses in test files and Rust `mod tests` (marked [test]); default false (only counted)" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": MAX_REFS, "description": "Max references, default 50" }
                 },
                 "required": ["name"],
@@ -210,7 +211,7 @@ fn git_tools() -> [Value; 2] {
     [
         json!({
             "name": "history",
-            "description": "git history of an indexed file: the last commits touching it (hash, date, author, subject) and, with start/end, who last changed each run of lines (blame). Use it to learn why code looks the way it does, or who to ask. Only for sources that are git repositories. Example: {\"source\": \"my-app\", \"path\": \"src/main.rs\", \"start\": 10, \"end\": 40}",
+            "description": "git history of an indexed file: the last commits touching the whole file (hash, date-time, author, subject); with start/end, also blame for those lines — who last changed this code. Use it to learn why code looks the way it does, or who to ask. Only for sources that are git repositories. Example: {\"source\": \"my-app\", \"path\": \"src/main.rs\", \"start\": 10, \"end\": 40}",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -226,7 +227,7 @@ fn git_tools() -> [Value; 2] {
         }),
         json!({
             "name": "propose",
-            "description": "Propose a new or updated markdown note: a note, decision, gotcha, how-to or tone guide you learned while working. Proposals are reviewed by a human (`hoard review`) before they land; until then nothing on the main branch or in search changes. Send the whole file as `content`, or a unified diff as `patch`. Example: {\"path\": \"gotchas/sqlite-wal.md\", \"content\": \"---\\ntype: gotcha\\n---\\n# WAL switch races\\n...\", \"reason\": \"Found while debugging startup\"}",
+            "description": "Propose a new or updated markdown note: a note, decision, gotcha, how-to or tone guide you learned while working. Proposals are reviewed by a human (`hoard review`) before they land; until then nothing on the main branch or in search changes. The kb source starts empty and fills as proposals are approved. Send the whole file as `content`, or a unified diff as `patch`. Example: {\"path\": \"gotchas/sqlite-wal.md\", \"content\": \"---\\ntype: gotcha\\n---\\n# WAL switch races\\n...\", \"reason\": \"Found while debugging startup\"}",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -325,15 +326,17 @@ async fn search(b: &impl Backend, args: Value) -> Result<String, String> {
     };
     let files = b.search(&p).await?;
     let srcs = b.sources().await?;
-    let pending: Vec<&str> = srcs
+    // Only sources this search covers, still empty because the background index is on them.
+    let pending: Vec<String> = srcs
         .iter()
         .filter(|s| s.indexing && s.indexed.is_none_or(|(f, _)| f == 0))
         .filter(|s| p.sources.is_empty() || p.sources.contains(&s.name))
-        .map(|s| s.name.as_str())
+        .filter(|s| p.kind.is_none_or(|k| k == s.kind))
+        .map(|s| format!("{} (0 files yet)", s.name))
         .collect();
     let note = (!pending.is_empty()).then(|| {
         format!(
-            "partial: true ({} still being indexed in the background; search again shortly)",
+            "partial: {}; being indexed in the background, search again shortly",
             pending.join(", ")
         )
     });
@@ -419,7 +422,12 @@ async fn sources(b: &impl Backend) -> Result<String, String> {
                 Some((files, chunks)) => format!("{files} files, {chunks} chunks"),
                 None => "not indexed".into(),
             };
-            format!("{} ({}) {}: {counts}", s.name, s.kind.as_str(), s.root)
+            let kb = if s.name == "kb" {
+                " (Hoard's knowledge base; proposals land here)"
+            } else {
+                ""
+            };
+            format!("{} ({}) {}: {counts}{kb}", s.name, s.kind.as_str(), s.root)
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -680,6 +688,8 @@ struct SymbolArgs {
 struct RefsArgs {
     name: String,
     source: Option<String>,
+    #[serde(default)]
+    include_tests: bool,
     limit: Option<u64>,
 }
 
@@ -739,11 +749,16 @@ async fn references(b: &impl Backend, args: Value) -> Result<String, String> {
     let a: RefsArgs = parse("references", args)?;
     check_name("references", &a.name)?;
     let limit = a.limit.unwrap_or(DEFAULT_REFS).clamp(1, MAX_REFS) as usize;
-    let mut refs = b
-        .references(&a.name, a.source.as_deref(), limit + 1)
+    let (mut refs, in_tests) = b
+        .references(&a.name, a.source.as_deref(), a.include_tests, limit + 1)
         .await?;
+    let tests_note =
+        (in_tests > 0).then(|| format!("+{in_tests} in tests (pass include_tests to list them)"));
     if refs.is_empty() {
-        return Ok(format!("No references to {:?}.", a.name));
+        return Ok(match tests_note {
+            Some(t) => format!("No references to {:?} outside tests; {t}.", a.name),
+            None => format!("No references to {:?}.", a.name),
+        });
     }
     let more = refs.len() > limit;
     refs.truncate(limit);
@@ -753,13 +768,23 @@ async fn references(b: &impl Backend, args: Value) -> Result<String, String> {
         refs.len(),
         a.name
     );
+    if let Some(t) = &tests_note {
+        out += &format!("; {t}");
+    }
     let mut last: Option<(&str, &str)> = None;
     for r in &refs {
         if last != Some((&r.source, &r.path)) {
             out += &format!("\n[{}] {}", r.source, r.path);
             last = Some((&r.source, &r.path));
         }
-        out += &format!("\n  {}: {}", r.line, r.ctx);
+        out += &format!("\n  {}", r.line);
+        if r.test {
+            out += " [test]";
+        }
+        if let Some(e) = &r.enclosing {
+            out += &format!(" in {e}");
+        }
+        out += &format!(": {}", r.ctx);
     }
     if more {
         out += &format!("\n[more; pass a higher limit (max {MAX_REFS}) or a source]");
@@ -904,13 +929,23 @@ mod tests {
             }
         }
         async fn sources(&self) -> Result<Vec<SourceInfo>, String> {
-            Ok(vec![SourceInfo {
-                name: "app".into(),
-                kind: SourceKind::Code,
-                root: "/r/app".into(),
-                indexed: self.indexed.then_some((1, 2)),
-                indexing: self.indexing,
-            }])
+            Ok(vec![
+                SourceInfo {
+                    name: "app".into(),
+                    kind: SourceKind::Code,
+                    root: "/r/app".into(),
+                    indexed: self.indexed.then_some((1, 2)),
+                    indexing: self.indexing,
+                },
+                // Empty, and already done by the background index.
+                SourceInfo {
+                    name: "kb".into(),
+                    kind: SourceKind::Knowledge,
+                    root: "/h/kb".into(),
+                    indexed: Some((0, 0)),
+                    indexing: false,
+                },
+            ])
         }
         async fn symbol(
             &self,
@@ -938,20 +973,35 @@ mod tests {
         }
         async fn references(
             &self,
-            _name: &str,
+            name: &str,
             _source: Option<&str>,
+            include_tests: bool,
             limit: usize,
-        ) -> Result<Vec<RefHit>, String> {
-            Ok([("src/a.rs", 9), ("src/a.rs", 12), ("src/b.rs", 1)]
-                .into_iter()
+        ) -> Result<(Vec<RefHit>, usize), String> {
+            let all = [
+                ("src/a.rs", 9, Some("Cli::run"), false),
+                ("src/a.rs", 12, None, false),
+                ("tests/b.rs", 1, Some("t"), true),
+            ];
+            let all = all.iter().filter(|r| name != "only_tests" || r.3);
+            let omitted = if include_tests {
+                0
+            } else {
+                all.clone().filter(|r| r.3).count()
+            };
+            let hits = all
+                .filter(|r| include_tests || !r.3)
                 .take(limit)
-                .map(|(p, line)| RefHit {
+                .map(|&(p, line, e, test)| RefHit {
                     source: "app".into(),
                     path: p.into(),
                     line,
                     ctx: format!("call{line}()"),
+                    enclosing: e.map(Into::into),
+                    test,
                 })
-                .collect())
+                .collect();
+            Ok((hits, omitted))
         }
         async fn outline(&self, _source: &str, path: &str) -> Result<Vec<Symbol>, String> {
             match path {
@@ -1023,7 +1073,7 @@ mod tests {
             let c = |s: &str| crate::ports::Commit {
                 hash: format!("{s}0123456789abcdef"),
                 author: "Ann".into(),
-                date: "2026-11-13".into(),
+                date: "2026-11-13 20:31".into(),
                 subject: format!("subject {s} limit {limit}"),
             };
             Ok(History {
@@ -1213,6 +1263,9 @@ mod tests {
         );
         let propose = tools[7]["description"].as_str().unwrap();
         assert!(propose.contains("reviewed by a human") && propose.contains("tone guide"));
+        assert!(propose.contains("kb source starts empty"), "{propose}");
+        let history = tools[5]["description"].as_str().unwrap();
+        assert!(history.contains("date-time") && history.contains("blame"));
     }
 
     #[test]
@@ -1227,11 +1280,11 @@ mod tests {
         assert_eq!(
             t,
             "[app] src/a.rs: last 2 commits, newest first\n\
-             aaaa0123 2026-11-13 Ann: subject aaaa limit 50\n\
-             bbbb0123 2026-11-13 Ann: subject bbbb limit 50\n\n\
+             aaaa0123 2026-11-13 20:31 Ann: subject aaaa limit 50\n\
+             bbbb0123 2026-11-13 20:31 Ann: subject bbbb limit 50\n\n\
              blame 3-6:\n\
-             3 aaaa0123 2026-11-13 Ann: subject aaaa limit 50\n\
-             4-6 bbbb0123 2026-11-13 Ann: subject bbbb limit 50"
+             3 aaaa0123 2026-11-13 20:31 Ann: subject aaaa limit 50\n\
+             4-6 bbbb0123 2026-11-13 20:31 Ann: subject bbbb limit 50"
         );
         let (t, _) = call_tool(&b, "history", json!({ "source": "app", "path": "a" }));
         assert!(!t.contains("blame") && t.contains("limit 10"), "{t}");
@@ -1418,11 +1471,32 @@ mod tests {
             ..Fake::default()
         };
         let (text, err) = call_tool(&b, "search", json!({ "query": "x" }));
-        assert!(!err && text.starts_with("partial: true (app "), "{text}");
-        let (text, _) = call_tool(&b, "search", json!({ "query": "x", "sources": ["other"] }));
-        assert!(text.contains("hoard index"), "{text}");
+        assert_eq!(
+            text,
+            "partial: app (0 files yet); being indexed in the background, search again shortly"
+        );
+        assert!(!err);
+        // Sources and kind filters leave app out: no partial line.
+        for args in [
+            json!({ "query": "x", "sources": ["other"] }),
+            json!({ "query": "x", "kind": "knowledge" }),
+        ] {
+            let (text, _) = call_tool(&b, "search", args);
+            assert!(text.contains("hoard index"), "{text}");
+        }
         let (text, _) = call_tool(&b, "sources", Value::Null);
-        assert_eq!(text, "app (code) /r/app: not indexed");
+        assert_eq!(
+            text,
+            "app (code) /r/app: not indexed\nkb (knowledge) /h/kb: 0 files, 0 chunks (Hoard's knowledge base; proposals land here)"
+        );
+        // An empty kb that is not being indexed never makes a search partial.
+        let b = Fake {
+            indexed: true,
+            indexing: true,
+            ..Fake::default()
+        };
+        let (text, _) = call_tool(&b, "search", json!({ "query": "x" }));
+        assert!(!text.contains("partial"), "{text}");
     }
 
     #[test]
@@ -1452,14 +1526,28 @@ mod tests {
         let (t, _) = call_tool(&b, "references", json!({ "name": "x" }));
         assert_eq!(
             t,
-            "3 references to x (confidence: name-match; same-named symbols are not told apart)\n[app] src/a.rs\n  9: call9()\n  12: call12()\n[app] src/b.rs\n  1: call1()"
+            "2 references to x (confidence: name-match; same-named symbols are not told apart); +1 in tests (pass include_tests to list them)\n[app] src/a.rs\n  9 in Cli::run: call9()\n  12: call12()"
         );
-        let (t, _) = call_tool(&b, "references", json!({ "name": "x", "limit": 2 }));
+        let (t, _) = call_tool(
+            &b,
+            "references",
+            json!({ "name": "x", "include_tests": true }),
+        );
+        assert_eq!(
+            t,
+            "3 references to x (confidence: name-match; same-named symbols are not told apart)\n[app] src/a.rs\n  9 in Cli::run: call9()\n  12: call12()\n[app] tests/b.rs\n  1 [test] in t: call1()"
+        );
+        let (t, _) = call_tool(&b, "references", json!({ "name": "x", "limit": 1 }));
         assert!(
-            t.starts_with("First 2 references") && t.ends_with("or a source]"),
+            t.starts_with("First 1 references") && t.ends_with("or a source]"),
             "{t}"
         );
-        assert!(!t.contains("b.rs"), "{t}");
+        assert!(!t.contains("12:"), "{t}");
+        let (t, _) = call_tool(&b, "references", json!({ "name": "only_tests" }));
+        assert_eq!(
+            t,
+            "No references to \"only_tests\" outside tests; +1 in tests (pass include_tests to list them)."
+        );
 
         let (t, _) = call_tool(
             &b,
@@ -1531,7 +1619,7 @@ mod tests {
         assert_eq!(
             r["result"]["prompts"],
             json!([
-                { "name": "review", "description": "Reviews code", "arguments": [] },
+                { "name": "review", "description": "Skill — fetch with prompts/get before working on this topic: Reviews code", "arguments": [] },
                 { "name": "tone/press", "description": "Tone guide: press", "arguments": [] }
             ])
         );

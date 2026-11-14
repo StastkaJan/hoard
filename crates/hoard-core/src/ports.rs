@@ -32,7 +32,8 @@ pub struct SourceInfo {
     pub root: String,
     /// `(files, chunks)`; `None` if never indexed.
     pub indexed: Option<(i64, i64)>,
-    /// This process is running the initial background index (it holds the indexer lock).
+    /// This process is running the initial background index (it holds the indexer lock)
+    /// and has not finished this source yet.
     pub indexing: bool,
 }
 
@@ -51,6 +52,10 @@ pub struct RefHit {
     pub path: String,
     pub line: u32,
     pub ctx: String,
+    /// Innermost definition whose lines contain `line`, as `Parent::name` or `name`.
+    pub enclosing: Option<String>,
+    /// In a test file or inside a Rust `mod tests`.
+    pub test: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,7 +70,7 @@ pub struct Commit {
     /// Full hash; all zeros for lines not committed yet.
     pub hash: String,
     pub author: String,
-    /// `YYYY-MM-DD`, in the author's time zone.
+    /// `YYYY-MM-DD HH:MM`, in the author's time zone.
     pub date: String,
     pub subject: String,
 }
@@ -127,13 +132,15 @@ pub trait Backend {
         source: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SymbolHit>, String>;
-    /// Name-match references, ordered by source, path, line.
+    /// Name-match references, ordered by source, path, line, and how many test references
+    /// were left out (always 0 with `include_tests`).
     async fn references(
         &self,
         name: &str,
         source: Option<&str>,
+        include_tests: bool,
         limit: usize,
-    ) -> Result<Vec<RefHit>, String>;
+    ) -> Result<(Vec<RefHit>, usize), String>;
     /// Symbols of one indexed file in line order.
     async fn outline(&self, source: &str, path: &str) -> Result<Vec<Symbol>, String>;
     /// Most-referenced definitions of a source, grouped by file, within `budget_tokens`.

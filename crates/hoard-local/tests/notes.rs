@@ -110,7 +110,7 @@ fn notes_backlinks_skills_and_tones_over_stdio() {
         &[
             init,
             req(2, "prompts/list", json!({})),
-            req(3, "prompts/get", json!({ "name": "tone/company" })),
+            req(3, "prompts/get", json!({ "name": "tone/company-voice" })),
             req(4, "prompts/get", json!({ "name": "review" })),
             call(5, "note", json!({ "title": "deploy steps" })),
             call(6, "note", json!({ "source": "kb", "path": "broken.md" })),
@@ -126,8 +126,8 @@ fn notes_backlinks_skills_and_tones_over_stdio() {
     assert_eq!(
         r[1]["result"]["prompts"],
         json!([
-            { "name": "review", "description": "Review a diff", "arguments": [] },
-            { "name": "tone/company", "description": "Tone guide: Company voice", "arguments": [] },
+            { "name": "review", "description": "Skill — fetch with prompts/get before working on this topic: Review a diff", "arguments": [] },
+            { "name": "tone/company-voice", "description": "Tone guide: Company voice", "arguments": [] },
             { "name": "tone/other", "description": "Tone guide: Other", "arguments": [] }
         ])
     );
@@ -157,7 +157,7 @@ fn notes_backlinks_skills_and_tones_over_stdio() {
 
     let (t, _) = tool_text(&r[6]);
     assert!(
-        t.ends_with("\ntone/company [kb] applies to: press-release, social, email, pr-description (default)\ntone/other [kb] applies to: "),
+        t.ends_with("\ntone/company-voice [kb] applies to: press-release, social, email, pr-description (default)\ntone/other [kb] applies to: "),
         "{t}"
     );
     let (t, err) = tool_text(&r[7]);
